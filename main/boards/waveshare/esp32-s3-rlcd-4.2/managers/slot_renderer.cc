@@ -514,22 +514,39 @@ private:
 
 void DrawTopHintBar(Canvas& c, const SlotEngine& engine) {
     c.FillRect(0, 0, SlotRenderer::kWidth, 22, kBlack);
-    const char* hint = "BOOT:转/停 双击:自动  KEY:加注 双击:换机 长按:菜单";
+    // 顶部实体按键从左到右为 KEY - PWR - BOOT，左区提示 KEY，右区提示 BOOT
+    const char* left_hint = "KEY:加注 双:换机 长:菜单";
+    const char* center_hint = nullptr;
+    const char* right_hint = "BOOT:转/停 双:自动";
     switch (engine.overlay()) {
         case SlotOverlay::kMenu:
-            hint = "KEY:选下一项  BOOT:确认  双击/长按KEY:返回";
+            left_hint = "KEY:下一项 双/长:返回";
+            right_hint = "BOOT:确认";
             break;
         case SlotOverlay::kPaytable:
-            hint = "赔率说明  短按BOOT或KEY返回游戏";
+            left_hint = "KEY:返回";
+            center_hint = "赔率说明";
+            right_hint = "BOOT:返回";
             break;
         case SlotOverlay::kBankrupt:
-            hint = "资金归零! 短按BOOT:新开一局(1000) 长按KEY:菜单";
+            left_hint = "KEY长按:菜单";
+            center_hint = "资金归零!";
+            right_hint = "BOOT:新开一局(1000)";
             break;
         case SlotOverlay::kNone:
         default:
             break;
     }
-    c.DrawTextCentered(SlotRenderer::kWidth / 2, 5, hint, kWhite, 1);
+    if (left_hint != nullptr) {
+        c.DrawText(8, 5, left_hint, kWhite, 1);
+    }
+    if (center_hint != nullptr) {
+        c.DrawTextCentered(SlotRenderer::kWidth / 2, 5, center_hint, kWhite, 1);
+    }
+    if (right_hint != nullptr) {
+        const int right_w = c.MeasureText(right_hint, 1);
+        c.DrawText(SlotRenderer::kWidth - 8 - right_w, 5, right_hint, kWhite, 1);
+    }
 }
 
 void DrawHudBar(Canvas& c, const SlotEngine& engine) {
