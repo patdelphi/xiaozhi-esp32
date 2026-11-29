@@ -31,6 +31,7 @@
 #include "application.h"
 #include "lvgl_theme.h"
 #include "lvgl_font.h"
+#include "managers/slot_manager.h"
 
 static const char *TAG = "CustomDisplay";
 
@@ -40,8 +41,9 @@ void CustomLcdDisplay::Lvgl_flush_cb(lv_display_t * disp, const lv_area_t * area
 {
     assert(disp != NULL);
     CustomLcdDisplay *self = (CustomLcdDisplay *)lv_display_get_user_data(disp);
-    // 无线投屏激活态时跳过 LVGL 刷屏，防止后台状态更新覆盖投屏图像
-    if (self->display_mode_.load() == MODE_CAST && self->cast_streaming_.load()) {
+    // 老虎机直绘模式或无线投屏激活态时跳过 LVGL 刷屏，防止后台状态更新覆盖画面
+    const DisplayMode mode = self->display_mode_.load();
+    if (mode == MODE_SLOT || (mode == MODE_CAST && self->cast_streaming_.load())) {
         lv_disp_flush_ready(disp);
         return;
     }
@@ -120,6 +122,7 @@ void CustomLcdDisplay::SetupUI() {
     if (current_theme_ == nullptr) {
         current_theme_ = LvglThemeManager::GetInstance().GetTheme("light");
     }
+    SlotManager::getInstance().init(this);
     ApplyDisplayMode();
     LoadMemoFromNvs();
     StartDataUpdateTask();
@@ -331,9 +334,13 @@ void CustomLcdDisplay::ApplyDisplayMode(bool allow_cast_blit) {
     if (weather_page_) lv_obj_add_flag(weather_page_, LV_OBJ_FLAG_HIDDEN);
     if (cast_page_) lv_obj_add_flag(cast_page_, LV_OBJ_FLAG_HIDDEN);
 
-    switch (display_mode_.load()) {
+    const DisplayMode mode = display_mode_.load();
+    SlotManager::getInstance().setActive(mode == MODE_SLOT);
+
+    switch (mode) {
         case MODE_WEATHER:
             if (weather_page_) lv_obj_remove_flag(weather_page_, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_invalidate(lv_screen_active());
             break;
         case MODE_CAST:
             if (cast_page_) lv_obj_remove_flag(cast_page_, LV_OBJ_FLAG_HIDDEN);
@@ -345,18 +352,30 @@ void CustomLcdDisplay::ApplyDisplayMode(bool allow_cast_blit) {
                     // 处于语音保护阶段时只缓存待刷标志，通话结束后补刷
                     cast_pending_blit_ = true;
                 }
+            } else {
+                lv_obj_invalidate(lv_screen_active());
             }
+            break;
+        case MODE_SLOT:
+            // 老虎机帧由 SlotManager 任务直绘下发，无需显示 LVGL 页面
             break;
     }
 }
 
 void CustomLcdDisplay::CycleDisplayMode() {
     DisplayLockGuard lock(this);
-    // 双页循环：首页 ↔ 无线投屏
-    if (display_mode_.load() == MODE_WEATHER) {
-        display_mode_.store(MODE_CAST);
-    } else {
-        display_mode_.store(MODE_WEATHER);
+    // 三页循环：首页 → 无线投屏 → Las Vegas 老虎机 → 首页
+    switch (display_mode_.load()) {
+        case MODE_WEATHER:
+            display_mode_.store(MODE_CAST);
+            break;
+        case MODE_CAST:
+            display_mode_.store(MODE_SLOT);
+            break;
+        case MODE_SLOT:
+        default:
+            display_mode_.store(MODE_WEATHER);
+            break;
     }
     ApplyDisplayMode();
     ESP_LOGI(TAG, "页面切换: %s", GetDisplayModeName());
@@ -366,6 +385,7 @@ const char* CustomLcdDisplay::GetDisplayModeName() const {
     switch (display_mode_.load()) {
         case MODE_WEATHER:  return "weather";
         case MODE_CAST:     return "cast";
+        case MODE_SLOT:     return "slot";
         default:            return "unknown";
     }
 }
@@ -386,6 +406,26 @@ void CustomLcdDisplay::SwitchToCastPage() {
         ApplyDisplayMode();
         ESP_LOGI(TAG, "切换到无线投屏页");
     }
+}
+
+void CustomLcdDisplay::SwitchToSlotPage() {
+    DisplayLockGuard lock(this);
+    if (display_mode_.load() != MODE_SLOT) {
+        display_mode_.store(MODE_SLOT);
+        ApplyDisplayMode();
+        ESP_LOGI(TAG, "切换到 Las Vegas 老虎机");
+    }
+}
+
+bool CustomLcdDisplay::BlitSlotFrame(const uint8_t* mono_buf, size_t len) {
+    if (!mono_buf || !rlcd_) {
+        return false;
+    }
+    DisplayLockGuard lock(this);
+    if (display_mode_.load() != MODE_SLOT) {
+        return false;
+    }
+    return rlcd_->RLCD_DisplayMono1Bit(mono_buf, len);
 }
 
 bool CustomLcdDisplay::UpdateCastFrame(const uint8_t* mono_buf, size_t len, bool auto_switch, bool allow_blit) {

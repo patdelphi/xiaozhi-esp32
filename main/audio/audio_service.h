@@ -143,6 +143,8 @@ public:
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+    // 非阻塞写入短促本地合成 PCM 音效到播放队列（仅空闲时使用，不影响对话排水通知状态）
+    bool TryPushPcmToPlaybackQueue(std::vector<int16_t>&& pcm);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);

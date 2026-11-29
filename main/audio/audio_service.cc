@@ -789,6 +789,23 @@ void AudioService::PlaySound(const std::string_view& ogg) {
     demuxer->Process(buf, size);
 }
 
+bool AudioService::TryPushPcmToPlaybackQueue(std::vector<int16_t>&& pcm) {
+    // 仅在解码队列空闲、播放队列未满且服务运行中时非阻塞入队本地合成 PCM 音效
+    std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+    if (service_stopped_.load() || pcm.empty() || !audio_decode_queue_.empty() ||
+        audio_playback_queue_.full()) {
+        return false;
+    }
+
+    AudioTask task;
+    task.type = kAudioTaskTypeDecodeToPlaybackQueue;
+    task.pcm = std::move(pcm);
+    // 注意：不修改 playback_drained_notified_，避免小游戏短音效触发对话结束回调
+    audio_playback_queue_.push_back(std::move(task));
+    audio_queue_cv_.notify_all();
+    return true;
+}
+
 bool AudioService::IsIdle() {
     std::lock_guard<std::mutex> lock(audio_queue_mutex_);
     return audio_encode_queue_.empty() && IsPlaybackDrainedLocked() && audio_testing_queue_.empty();

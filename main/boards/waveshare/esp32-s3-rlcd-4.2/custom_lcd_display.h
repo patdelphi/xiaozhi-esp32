@@ -13,7 +13,7 @@
 #include "managers/sensor_manager.h"
 #include "managers/weather_manager.h"
 
-// 天气站首页 + AI 混合显示 / 无线投屏双页显示
+// 天气站首页 + AI 混合显示 / 无线投屏 / Las Vegas 老虎机三页显示
 //
 // 屏幕布局 (400x300, 1-bit 单色 RLCD)：
 // ┌──────────────────┬──────────────────┐
@@ -37,6 +37,7 @@ private:
     enum DisplayMode {
         MODE_WEATHER = 0,
         MODE_CAST = 1,
+        MODE_SLOT = 2,
     };
     std::atomic<DisplayMode> display_mode_{MODE_WEATHER};
 
@@ -152,13 +153,16 @@ public:
     void RefreshMemoDisplay();
     void RefreshMemoDisplayInternal();
 
-    // 首页与无线投屏双页切换
+    // 首页 / 无线投屏 / 老虎机三页切换
     void CycleDisplayMode();
     bool IsCastMode() const { return display_mode_.load() == MODE_CAST; }
+    bool IsSlotMode() const { return display_mode_.load() == MODE_SLOT; }
     bool IsCastStreaming() const { return cast_streaming_.load(); }
     const char* GetDisplayModeName() const;
     void SwitchToWeatherPage();
     void SwitchToCastPage();
+    void SwitchToSlotPage();
+    bool BlitSlotFrame(const uint8_t* mono_buf, size_t len);
 
     // 无线投屏帧更新与等待页控制
     bool UpdateCastFrame(const uint8_t* mono_buf, size_t len, bool auto_switch, bool allow_blit);

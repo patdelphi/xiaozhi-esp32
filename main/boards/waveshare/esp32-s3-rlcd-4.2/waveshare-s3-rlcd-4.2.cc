@@ -20,6 +20,7 @@
 #include "managers/sensor_manager.h"
 #include "managers/cast_manager.h"
 #include "managers/weather_manager.h"
+#include "managers/slot_manager.h"
 
 #define TAG "waveshare_rlcd_4_2"
 
@@ -77,9 +78,13 @@ private:
     }
 
     void InitializeButtons() { 
-        // BOOT 按钮（GPIO0）- 主要交互按键
+        // BOOT 按钮（GPIO0）- 严禁注册 OnLongPress（该板长按 BOOT 会触发硬件断电关机）
         boot_button_.OnClick([this]() {
             if (display_) display_->NotifyUserActivity();  // 记录用户活动
+            if (display_ && display_->IsSlotMode()) {
+                SlotManager::getInstance().onBootClick();
+                return;
+            }
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
@@ -88,20 +93,28 @@ private:
             app.ToggleChatState();
         });
 
-#if CONFIG_USE_DEVICE_AEC
         boot_button_.OnDoubleClick([this]() {
             if (display_) display_->NotifyUserActivity();
+            if (display_ && display_->IsSlotMode()) {
+                SlotManager::getInstance().onBootDoubleClick();
+                return;
+            }
+#if CONFIG_USE_DEVICE_AEC
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateIdle) {
                 app.SetAecMode(app.GetAecMode() == kAecOff ? kAecOnDeviceSide : kAecOff);
             }
-        });
 #endif
+        });
 
-        // USER 按钮（GPIO18）- 辅助功能按键
+        // USER 按钮（GPIO18）- 页面内辅助/全局切页按键
         user_button_.OnClick([this]() {
             if (display_) {
                 display_->NotifyUserActivity();  // 记录用户活动
+                if (display_->IsSlotMode()) {
+                    SlotManager::getInstance().onKeyClick();
+                    return;
+                }
                 display_->CycleDisplayMode();
                 ESP_LOGI(TAG, "USER 按钮单击：切换屏幕页 (%s)", display_->GetDisplayModeName());
             }
@@ -109,12 +122,20 @@ private:
 
         user_button_.OnDoubleClick([this]() {
             if (display_) display_->NotifyUserActivity();  // 记录用户活动
+            if (display_ && display_->IsSlotMode()) {
+                SlotManager::getInstance().onKeyDoubleClick();
+                return;
+            }
             // 双击：刷新所有数据（天气、传感器、时间）
             RefreshAllData();
         });
 
         user_button_.OnLongPress([this]() {
             if (display_) display_->NotifyUserActivity();  // 记录用户活动
+            if (display_ && display_->IsSlotMode()) {
+                SlotManager::getInstance().onKeyLongPress();
+                return;
+            }
             // 长按：显示系统信息
             ShowSystemInfo();
         });
@@ -345,10 +366,10 @@ private:
         // ===== 屏幕切换工具（语音可调用）=====
         mcp_server.AddTool(
             "self.disp.switch",
-            "Switch display page between home screen and wireless cast.\n"
-            "Use when user says: '切到首页', '打开天气页', '切换屏幕', '切到投屏页', '打开无线投屏', 'switch screen'.\n"
+            "Switch display page between home screen, wireless cast, and Las Vegas slot game.\n"
+            "Use when user says: '切到首页', '打开天气页', '切换屏幕', '切到投屏页', '打开无线投屏', '打开老虎机', '切到老虎机', '玩老虎机', 'switch screen'.\n"
             "Args:\n"
-            "  `mode`: 'toggle' | 'weather' | 'cast' (default: 'toggle')",
+            "  `mode`: 'toggle' | 'weather' | 'cast' | 'slot' (default: 'toggle')",
             PropertyList({
                 Property("mode", kPropertyTypeString, std::string("toggle"))
             }),
@@ -374,10 +395,13 @@ private:
                     display_->SwitchToWeatherPage();
                 } else if (mode == "cast") {
                     display_->SwitchToCastPage();
+                } else if (mode == "slot") {
+                    display_->SwitchToSlotPage();
                 } else {
-                    return std::string("参数 mode 无效，请使用 toggle/weather/cast");
+                    return std::string("参数 mode 无效，请使用 toggle/weather/cast/slot");
                 }
 
+                if (display_->IsSlotMode()) return std::string("已切换到 Las Vegas 老虎机");
                 if (display_->IsCastMode()) return std::string("已切换到无线投屏页");
                 return std::string("已切换到小智首页");
             }

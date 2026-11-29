@@ -173,8 +173,8 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
         bool minute_changed = (timeinfo.tm_min != self->last_min_);
         
         // ===== UI 更新（每秒）=====
-        // 🔑 如果正在显示系统信息滚动，跳过整个 UI 更新块（避免锁竞争）
-        if (!self->showing_system_info_) {
+        // 🔑 如果正在显示系统信息滚动或处于老虎机直绘界面，跳过 LVGL UI 更新（避免锁竞争/无效重绘）
+        if (!self->showing_system_info_ && !self->IsSlotMode()) {
             DisplayLockGuard lock(self);
             
             // 时间跳变保护：NTP 同步后，如果系统 epoch 被外部改了（偏差>2小时），
@@ -287,8 +287,8 @@ void CustomLcdDisplay::DataUpdateTask(void *arg) {
         }
 
         // ===== 其他 UI 更新（需要重新获取锁）=====
-        // 🔑 如果正在显示系统信息滚动，跳过 UI 更新（避免锁竞争）
-        if (!self->showing_system_info_) {
+        // 🔑 如果正在显示系统信息滚动或处于老虎机直绘界面，跳过 LVGL UI 更新
+        if (!self->showing_system_info_ && !self->IsSlotMode()) {
             DisplayLockGuard lock(self);
             static uint32_t last_noncritical_ui_update_ms = 0;
             const bool allow_noncritical_update =
