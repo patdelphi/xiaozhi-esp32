@@ -190,6 +190,23 @@ void TestBalanceZeroBankruptAndControls() {
     engine.OnLeavePage();
     assert(!engine.auto_spin());
     assert(engine.DrainSfxEvents().empty());
+    engine.QuickStop();
+
+    // 验证节流存盘标志：StartSpin 不写盘，自动玩时 urgent=false，手动/停自动时 urgent=true
+    {
+        bool urgent = true;
+        engine.ConsumeSaveDirty(&urgent);
+        assert(engine.StartSpin());
+        assert(!engine.ConsumeSaveDirty(&urgent));  // 开转瞬间不触发存盘
+        engine.QuickStop();
+        assert(engine.ConsumeSaveDirty(&urgent) && urgent);  // 手动局停轮立刻存盘
+
+        engine.OnBootDoubleClick();  // 开启自动拉杆
+        engine.ConsumeSaveDirty(&urgent);
+        engine.QuickStop();
+        assert(engine.ConsumeSaveDirty(&urgent) && !urgent);  // 自动连续局非紧急，可合并节流
+        engine.OnBootClick();  // 关闭自动拉杆
+    }
 
     // 验证 KEY 长按打开菜单 -> 切出回首页返回动作 kExitHome
     engine.OnKeyLongPress();
@@ -262,6 +279,83 @@ void TestMonteCarloRtp() {
     std::printf("[PASS] 双机台 10 万次蒙特卡洛 RTP 验证通过\n");
 }
 
+void TestFastBitPackerParity() {
+    constexpr int kWidth = 400;
+    constexpr int kHeight = 300;
+    constexpr int kH4 = kHeight >> 2;
+    constexpr int kRowBytes = kWidth >> 3;
+    constexpr int kOutLen = 15000;
+
+    // 构造与 rlcd_driver.cc InitLandscapeLUT 完全一致的查找表参考输出
+    std::vector<uint16_t> lut_idx(kWidth * kHeight);
+    std::vector<uint8_t> lut_bit(kWidth * kHeight);
+    for (int y = 0; y < kHeight; ++y) {
+        int inv_y = kHeight - 1 - y;
+        int block_y = inv_y >> 2;
+        uint8_t local_y = static_cast<uint8_t>(inv_y & 3);
+        for (int x = 0; x < kWidth; ++x) {
+            int byte_x = x >> 1;
+            uint8_t local_x = static_cast<uint8_t>(x & 1);
+            lut_idx[x * kHeight + y] = static_cast<uint16_t>(byte_x * kH4 + block_y);
+            lut_bit[x * kHeight + y] = static_cast<uint8_t>(1u << (7 - ((local_y << 1) | local_x)));
+        }
+    }
+
+    std::vector<uint8_t> src(kOutLen);
+    uint32_t seed = 0xCAFEBABEu;
+    for (int i = 0; i < kOutLen; ++i) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        src[i] = static_cast<uint8_t>(seed & 0xFFu);
+    }
+
+    std::vector<uint8_t> ref_out(kOutLen, 0xA5u);
+    for (int y = 0; y < kHeight; ++y) {
+        const uint8_t* row_ptr = src.data() + y * kRowBytes;
+        int x_base = 0;
+        for (int bx = 0; bx < kRowBytes; ++bx) {
+            const uint8_t bv = row_ptr[bx];
+            for (int bit = 0; bit < 8; ++bit) {
+                int x = x_base + bit;
+                uint32_t idx = lut_idx[x * kHeight + y];
+                uint8_t mask = lut_bit[x * kHeight + y];
+                if (bv & (0x80u >> bit)) ref_out[idx] |= mask;
+                else ref_out[idx] &= static_cast<uint8_t>(~mask);
+            }
+            x_base += 8;
+        }
+    }
+
+    // 与 rlcd_driver.cc 400x300 高速直写完全一致的位打包逻辑
+    std::vector<uint8_t> fast_out(kOutLen, 0x00u);
+    for (int block_y = 0; block_y < kH4; ++block_y) {
+        const int y0 = 299 - (block_y << 2);
+        const uint8_t* r0 = src.data() + y0 * kRowBytes;
+        const uint8_t* r1 = r0 - kRowBytes;
+        const uint8_t* r2 = r1 - kRowBytes;
+        const uint8_t* r3 = r2 - kRowBytes;
+        for (int bx = 0; bx < kRowBytes; ++bx) {
+            const uint8_t b0 = r0[bx];
+            const uint8_t b1 = r1[bx];
+            const uint8_t b2 = r2[bx];
+            const uint8_t b3 = r3[bx];
+            const int out_base = (bx << 2) * kH4 + block_y;
+            fast_out[out_base] = static_cast<uint8_t>(
+                (b0 & 0xC0u) | ((b1 & 0xC0u) >> 2) | ((b2 & 0xC0u) >> 4) | (b3 >> 6));
+            fast_out[out_base + kH4] = static_cast<uint8_t>(
+                ((b0 & 0x30u) << 2) | (b1 & 0x30u) | ((b2 & 0x30u) >> 2) | ((b3 & 0x30u) >> 4));
+            fast_out[out_base + kH4 * 2] = static_cast<uint8_t>(
+                ((b0 & 0x0Cu) << 4) | ((b1 & 0x0Cu) << 2) | (b2 & 0x0Cu) | ((b3 & 0x0Cu) >> 2));
+            fast_out[out_base + kH4 * 3] = static_cast<uint8_t>(
+                (b0 << 6) | ((b1 & 0x03u) << 4) | ((b2 & 0x03u) << 2) | (b3 & 0x03u));
+        }
+    }
+
+    assert(fast_out == ref_out);
+    std::printf("[PASS] RLCD 400x300 高速位打包与 LUT 15,000 字节比特级完全一致\n");
+}
+
 }  // namespace
 
 int main() {
@@ -269,5 +363,6 @@ int main() {
     TestVegas5LinePayoutsAndFreeSpins();
     TestBalanceZeroBankruptAndControls();
     TestMonteCarloRtp();
+    TestFastBitPackerParity();
     return 0;
 }

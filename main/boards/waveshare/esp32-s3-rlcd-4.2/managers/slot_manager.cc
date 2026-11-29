@@ -1,16 +1,19 @@
 /*
  * 程序说明：Waveshare ESP32-S3-RLCD-4.2 老虎机页面管理器实现
- * 协调硬件随机数、NVS 余额/配置持久化、FreeRTOS 20FPS 动画任务及非阻塞复古 PCM 音效合成。
+ * 包含按需创建 PSRAM/任务、单 blob NVS 节流存盘（兼顾旧 key 迁移）、
+ * 空闲 portMAX_DELAY 零唤醒休眠、以及零拷贝单缓冲 PCM 合成音效。
  */
 
 #include "slot_manager.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <esp_heap_caps.h>
 #include <esp_log.h>
 #include <esp_random.h>
 #include <esp_timer.h>
+#include <nvs.h>
 
 #include "application.h"
 #include "audio_codec.h"
@@ -24,6 +27,7 @@ namespace {
 constexpr const char* TAG = "SlotManager";
 constexpr int kDefaultSampleRate = 24000;
 constexpr float kTwoPi = 6.28318530718f;
+constexpr int64_t kAutoSaveIntervalUs = 12LL * 1000LL * 1000LL;  // 自动拉杆时每 12 秒合并写盘
 
 enum class WaveShape : uint8_t {
     kSquare = 0,
@@ -31,7 +35,7 @@ enum class WaveShape : uint8_t {
     kSine = 2,
 };
 
-// 向 PCM 缓冲追加单个包络音符，带淡入淡出防止爆音
+// 向已有 PCM 向量尾部直接追加单音符（零中间拷贝）
 void AppendTone(std::vector<int16_t>& pcm,
                 int sample_rate,
                 float freq_start,
@@ -44,7 +48,6 @@ void AppendTone(std::vector<int16_t>& pcm,
     const int release = std::max(1, count / 4);
     float phase = 0.0f;
 
-    pcm.reserve(pcm.size() + static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
         const float progress = static_cast<float>(i) / static_cast<float>(count);
         const float freq = freq_start + (freq_end - freq_start) * progress;
@@ -81,8 +84,31 @@ void AppendSilence(std::vector<int16_t>& pcm, int sample_rate, int duration_ms) 
     pcm.insert(pcm.end(), static_cast<size_t>(count), 0);
 }
 
-std::vector<int16_t> BuildSfxPcm(SlotSfxEvent ev, int sample_rate) {
+int EstimateSfxDurationMs(SlotSfxEvent ev) {
+    switch (ev) {
+        case SlotSfxEvent::kWinBig:      return 390;
+        case SlotSfxEvent::kFreeTrigger: return 330;
+        case SlotSfxEvent::kBankrupt:    return 280;
+        case SlotSfxEvent::kWinSmall:    return 165;
+        case SlotSfxEvent::kLever:       return 135;
+        case SlotSfxEvent::kTension:     return 100;
+        case SlotSfxEvent::kStop:        return 45;
+        case SlotSfxEvent::kUiClick:
+        case SlotSfxEvent::kTick:
+        default:                         return 25;
+    }
+}
+
+// 预分配单块目标缓冲并直接写入静音预热 + 合成波形，将峰值 SRAM 减半
+std::vector<int16_t> BuildSfxPcm(SlotSfxEvent ev, int sample_rate, bool prepend_warmup_silence) {
+    const int total_ms = EstimateSfxDurationMs(ev) + (prepend_warmup_silence ? 60 : 0);
     std::vector<int16_t> pcm;
+    pcm.reserve(static_cast<size_t>((sample_rate * total_ms) / 1000 + 32));
+
+    if (prepend_warmup_silence) {
+        AppendSilence(pcm, sample_rate, 60);
+    }
+
     switch (ev) {
         case SlotSfxEvent::kUiClick:
             AppendTone(pcm, sample_rate, 1100.0f, 1300.0f, 22, 4200, WaveShape::kTriangle);
@@ -133,6 +159,22 @@ std::vector<int16_t> BuildSfxPcm(SlotSfxEvent ev, int sample_rate) {
     return pcm;
 }
 
+SlotNvsBlob PackBlob(const SlotSaveState& save) {
+    SlotNvsBlob b;
+    b.magic = 0x534C4F54u;
+    b.version = 1;
+    b.machine_type = save.machine_type;
+    b.bet_index_777 = save.bet_index_777;
+    b.bet_index_5line = save.bet_index_5line;
+    b.sfx_enabled = save.sfx_enabled ? 1 : 0;
+    b.free_spins = save.free_spins;
+    b.balance = save.balance;
+    b.peak_balance = save.peak_balance;
+    b.total_spins = save.total_spins;
+    b.free_spin_bet = save.free_spin_bet;
+    return b;
+}
+
 }  // namespace
 
 SlotManager& SlotManager::getInstance() {
@@ -141,75 +183,144 @@ SlotManager& SlotManager::getInstance() {
 }
 
 void SlotManager::init(CustomLcdDisplay* display) {
-    if (initialized_.exchange(true)) {
+    display_ = display;
+    initialized_.store(true);
+    ESP_LOGI(TAG, "Las Vegas 老虎机已就绪（按需加载）");
+}
+
+void SlotManager::EnsureRuntimeStartedLocked() {
+    if (runtime_started_) {
         return;
     }
 
-    display_ = display;
     frame_buf_ = static_cast<uint8_t*>(
         heap_caps_malloc(SlotRenderer::kFrameBytes, MALLOC_CAP_SPIRAM));
     if (!frame_buf_) {
         ESP_LOGE(TAG, "PSRAM 帧缓冲分配失败");
-        initialized_.store(false);
         return;
     }
 
-    // 替换为 ESP32-S3 硬件真随机数源，并载入 NVS 持久化进度
+    // 首次进入老虎机界面时再初始化引擎随机数、读取 NVS 存档并创建任务，平时零内存占用
     engine_ = SlotEngine([]() -> uint32_t { return esp_random(); });
     LoadFromNvs();
 
-    xTaskCreate(TaskEntry, "slot_task", 4096, this, 2, &task_handle_);
-    ESP_LOGI(TAG, "Las Vegas 老虎机管理器初始化完成 (BAL=%ld, 机台=%s)",
+    if (xTaskCreate(TaskEntry, "slot_task", 4096, this, 2, &task_handle_) != pdPASS) {
+        ESP_LOGE(TAG, "slot_task 创建失败");
+        heap_caps_free(frame_buf_);
+        frame_buf_ = nullptr;
+        task_handle_ = nullptr;
+        return;
+    }
+
+    runtime_started_ = true;
+    ESP_LOGI(TAG, "Las Vegas 老虎机按需启动完成 (BAL=%ld, 机台=%s)",
              static_cast<long>(engine_.balance()),
              engine_.machine_type() == SlotMachineType::kClassic777 ? "777" : "5-LINE");
 }
 
 void SlotManager::LoadFromNvs() {
-    Settings s("slot", false);
     SlotSaveState save;
-    save.balance = s.GetInt("bal", SlotEngine::kInitialBalance);
-    save.peak_balance = s.GetInt("peak", SlotEngine::kInitialBalance);
-    save.total_spins = static_cast<uint32_t>(s.GetInt("spins", 0));
-    save.free_spins = static_cast<uint16_t>(std::max<int32_t>(0, s.GetInt("fspins", 0)));
-    save.free_spin_bet = s.GetInt("fbet", 0);
-    save.machine_type = static_cast<uint8_t>(s.GetInt("mode", 0));
-    save.bet_index_777 = static_cast<uint8_t>(s.GetInt("b777", 1));
-    save.bet_index_5line = static_cast<uint8_t>(s.GetInt("b5l", 0));
-    save.auto_spin = false;  // 开机不自动延续自动拉杆，避免开机误扣分
-    save.sfx_enabled = s.GetBool("sfx", true);
+    bool loaded_blob = false;
 
-    std::lock_guard<std::mutex> lock(mutex_);
+    nvs_handle_t handle = 0;
+    if (nvs_open("slot", NVS_READONLY, &handle) == ESP_OK) {
+        SlotNvsBlob blob;
+        size_t len = sizeof(blob);
+        if (nvs_get_blob(handle, "state", &blob, &len) == ESP_OK &&
+            len == sizeof(blob) && blob.magic == 0x534C4F54u && blob.version == 1) {
+            save.balance = blob.balance;
+            save.peak_balance = blob.peak_balance;
+            save.total_spins = blob.total_spins;
+            save.free_spins = blob.free_spins;
+            save.free_spin_bet = blob.free_spin_bet;
+            save.machine_type = blob.machine_type;
+            save.bet_index_777 = blob.bet_index_777;
+            save.bet_index_5line = blob.bet_index_5line;
+            save.sfx_enabled = (blob.sfx_enabled != 0);
+            save.auto_spin = false;
+            last_saved_blob_ = blob;
+            has_saved_blob_ = true;
+            loaded_blob = true;
+        }
+        nvs_close(handle);
+    }
+
+    if (!loaded_blob) {
+        // 兼容旧版多 key 存档迁移
+        Settings s("slot", false);
+        save.balance = s.GetInt("bal", SlotEngine::kInitialBalance);
+        save.peak_balance = s.GetInt("peak", SlotEngine::kInitialBalance);
+        save.total_spins = static_cast<uint32_t>(s.GetInt("spins", 0));
+        save.free_spins = static_cast<uint16_t>(std::max<int32_t>(0, s.GetInt("fspins", 0)));
+        save.free_spin_bet = s.GetInt("fbet", 0);
+        save.machine_type = static_cast<uint8_t>(s.GetInt("mode", 0));
+        save.bet_index_777 = static_cast<uint8_t>(s.GetInt("b777", 1));
+        save.bet_index_5line = static_cast<uint8_t>(s.GetInt("b5l", 0));
+        save.auto_spin = false;
+        save.sfx_enabled = s.GetBool("sfx", true);
+        has_saved_blob_ = false;
+    }
+
     engine_.LoadState(save);
 }
 
 void SlotManager::SaveToNvs(const SlotSaveState& save) {
-    Settings s("slot", true);
-    s.SetInt("bal", save.balance);
-    s.SetInt("peak", save.peak_balance);
-    s.SetInt("spins", static_cast<int32_t>(save.total_spins));
-    s.SetInt("fspins", static_cast<int32_t>(save.free_spins));
-    s.SetInt("fbet", save.free_spin_bet);
-    s.SetInt("mode", static_cast<int32_t>(save.machine_type));
-    s.SetInt("b777", static_cast<int32_t>(save.bet_index_777));
-    s.SetInt("b5l", static_cast<int32_t>(save.bet_index_5line));
-    s.SetBool("sfx", save.sfx_enabled);
+    const SlotNvsBlob blob = PackBlob(save);
+    if (has_saved_blob_ && std::memcmp(&blob, &last_saved_blob_, sizeof(blob)) == 0) {
+        return;
+    }
+
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open("slot", NVS_READWRITE, &handle);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "打开 slot NVS 失败: %s", esp_err_to_name(err));
+        return;
+    }
+
+    err = nvs_set_blob(handle, "state", &blob, sizeof(blob));
+    if (err == ESP_OK) {
+        err = nvs_commit(handle);
+        if (err == ESP_OK) {
+            last_saved_blob_ = blob;
+            has_saved_blob_ = true;
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "写入 slot NVS 存档失败: %s", esp_err_to_name(err));
+    }
+    nvs_close(handle);
 }
 
 void SlotManager::setActive(bool active) {
-    active_.store(active);
+    if (!initialized_.load()) {
+        return;
+    }
+
+    TaskHandle_t notify_target = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (active) {
+            EnsureRuntimeStartedLocked();
+            if (!runtime_started_) {
+                return;
+            }
+            active_.store(true);
             force_render_ = true;
+            notify_target = task_handle_;
         } else {
-            // 离开老虎机页面时静默暂停自动拉杆并丢弃待处理输入与残留点击音效
-            input_queue_.clear();
-            engine_.OnLeavePage();
-            engine_.DrainSfxEvents();
+            active_.store(false);
+            if (runtime_started_) {
+                // 离开老虎机页面时静默暂停自动拉杆并丢弃待处理输入与残留点击音效
+                input_queue_.clear();
+                engine_.OnLeavePage();
+                engine_.DrainSfxEvents();
+                notify_target = task_handle_;
+            }
         }
     }
-    if (task_handle_) {
-        xTaskNotifyGive(task_handle_);
+
+    if (notify_target) {
+        xTaskNotifyGive(notify_target);
     }
 }
 
@@ -217,14 +328,19 @@ void SlotManager::EnqueueInput(InputEvent ev) {
     if (!initialized_.load() || !active_.load()) {
         return;
     }
+    TaskHandle_t notify_target = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!runtime_started_) {
+            return;
+        }
         if (input_queue_.size() < 8) {
             input_queue_.push_back(ev);
         }
+        notify_target = task_handle_;
     }
-    if (task_handle_) {
-        xTaskNotifyGive(task_handle_);
+    if (notify_target) {
+        xTaskNotifyGive(notify_target);
     }
 }
 
@@ -280,14 +396,8 @@ void SlotManager::PlaySynthesizedSfx(const std::vector<SlotSfxEvent>& events) {
     }
 
     const bool high_priority = (best_prio >= 2);
-    std::vector<int16_t> pcm;
-    // 功放休眠重新上电有约 50~60ms 爬坡时间，先补一段静音预热避免吞掉短音效首音
-    if (codec && !codec->output_enabled()) {
-        AppendSilence(pcm, sample_rate, 60);
-    }
-    std::vector<int16_t> tone = BuildSfxPcm(chosen, sample_rate);
-    pcm.insert(pcm.end(), tone.begin(), tone.end());
-
+    const bool need_warmup = (codec && !codec->output_enabled());
+    std::vector<int16_t> pcm = BuildSfxPcm(chosen, sample_rate, need_warmup);
     if (!pcm.empty()) {
         app.GetAudioService().TryPushPcmToPlaybackQueue(std::move(pcm), high_priority);
     }
@@ -300,10 +410,30 @@ void SlotManager::TaskEntry(void* arg) {
 
 void SlotManager::TaskLoop() {
     int64_t last_tick_us = esp_timer_get_time();
+    int64_t last_save_us = last_tick_us;
+    bool has_pending_save = false;
+    bool has_urgent_save = false;
+    SlotSaveState pending_snapshot{};
 
     while (true) {
         if (!active_.load()) {
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+            // 离页前将任何节流挂起的存档先刷盘，再彻底阻塞零唤醒休眠
+            bool urgent_now = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (engine_.ConsumeSaveDirty(&urgent_now)) {
+                    has_pending_save = true;
+                    pending_snapshot = engine_.ExportState();
+                }
+            }
+            if (has_pending_save) {
+                SaveToNvs(pending_snapshot);
+                has_pending_save = false;
+                has_urgent_save = false;
+                last_save_us = esp_timer_get_time();
+            }
+
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             last_tick_us = esp_timer_get_time();
             continue;
         }
@@ -314,9 +444,8 @@ void SlotManager::TaskLoop() {
         last_tick_us = now_us;
 
         bool need_blit = false;
-        bool need_save = false;
         bool animating = false;
-        SlotSaveState save_snapshot;
+        bool auto_mode = false;
         SlotMenuAction menu_action = SlotMenuAction::kNone;
         std::vector<SlotSfxEvent> sfx_events;
 
@@ -352,9 +481,13 @@ void SlotManager::TaskLoop() {
             engine_.Tick(dt_ms);
 
             sfx_events = engine_.DrainSfxEvents();
-            need_save = engine_.ConsumeSaveDirty();
-            if (need_save) {
-                save_snapshot = engine_.ExportState();
+            bool urgent_now = false;
+            if (engine_.ConsumeSaveDirty(&urgent_now)) {
+                has_pending_save = true;
+                if (urgent_now) {
+                    has_urgent_save = true;
+                }
+                pending_snapshot = engine_.ExportState();
             }
 
             if ((force_render_ || engine_.ConsumeRenderDirty()) &&
@@ -364,12 +497,20 @@ void SlotManager::TaskLoop() {
                 need_blit = true;
             }
             animating = engine_.IsAnimating();
+            auto_mode = engine_.auto_spin();
         }
 
         // 所有阻塞或加外部锁操作均严格放在 SlotManager 锁外，杜绝死锁
-        if (need_save) {
-            SaveToNvs(save_snapshot);
+        // 自动游玩期间每 12 秒合并存盘；紧急保存或停止自动时立即刷盘
+        if (has_pending_save &&
+            (has_urgent_save || !auto_mode || !animating ||
+             (now_us - last_save_us >= kAutoSaveIntervalUs))) {
+            SaveToNvs(pending_snapshot);
+            has_pending_save = false;
+            has_urgent_save = false;
+            last_save_us = esp_timer_get_time();
         }
+
         if (!sfx_events.empty()) {
             PlaySynthesizedSfx(sfx_events);
         }
@@ -383,7 +524,8 @@ void SlotManager::TaskLoop() {
             display_->BlitSlotFrame(frame_buf_, SlotRenderer::kFrameBytes);
         }
 
-        const uint32_t wait_ms = animating ? 50u : 200u;
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
+        // 仅在滚动/中奖动效或自动玩倒计时时以 50ms(20FPS) 节拍运行，静态待机彻底阻塞零唤醒
+        const TickType_t wait_ticks = animating ? pdMS_TO_TICKS(50) : portMAX_DELAY;
+        ulTaskNotifyTake(pdTRUE, wait_ticks);
     }
 }

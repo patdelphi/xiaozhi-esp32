@@ -170,8 +170,11 @@ void SlotEngine::MarkRenderDirty() {
     render_dirty_ = true;
 }
 
-void SlotEngine::MarkSaveDirty() {
+void SlotEngine::MarkSaveDirty(bool urgent) {
     save_dirty_ = true;
+    if (urgent) {
+        save_urgent_ = true;
+    }
 }
 
 const uint8_t* SlotEngine::GetClassicStrip(int reel) {
@@ -618,9 +621,9 @@ bool SlotEngine::StartSpin() {
         status_message_ = last_spin_was_free_ ? "FREE SPIN 免费旋转中..." : "5 线滚轮旋转中...";
     }
 
+    // 仅记录渲染脏，开转瞬间不写 Flash（改由停轮结算后统一节流存盘）
     EmitSfx(SlotSfxEvent::kLever);
     MarkRenderDirty();
-    MarkSaveDirty();
     return true;
 }
 
@@ -674,9 +677,11 @@ void SlotEngine::FinishAllReelsAndEnterWinShow() {
     state_elapsed_ms_ = 0;
     auto_wait_ms_ = 0;
     FormatWinStatusMessage();
-    // 归零时不立即遮挡落点画面，由 kWinShow 展示 750ms 后在 Tick() 中弹出破产弹窗
+    // 归零时不立即遮挡落点画面，由 kWinShow 展示 750ms 后在 Tick() 中弹出破产弹窗；
+    // 自动连续游玩期间延后节流存盘，手动局或归零立刻存盘
+    const bool bankrupt_pending = (balance_ <= 0 && free_spins_ == 0);
     MarkRenderDirty();
-    MarkSaveDirty();
+    MarkSaveDirty(!auto_spin_ || bankrupt_pending);
 }
 
 void SlotEngine::EnterBankruptIfNeeded() {
@@ -1095,9 +1100,13 @@ std::vector<SlotSfxEvent> SlotEngine::DrainSfxEvents() {
     return out;
 }
 
-bool SlotEngine::ConsumeSaveDirty() {
+bool SlotEngine::ConsumeSaveDirty(bool* out_urgent) {
     const bool dirty = save_dirty_;
+    if (out_urgent) {
+        *out_urgent = save_urgent_;
+    }
     save_dirty_ = false;
+    save_urgent_ = false;
     return dirty;
 }
 

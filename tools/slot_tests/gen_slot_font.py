@@ -6,6 +6,7 @@
 通过 Windows 系统字体渲染为 12x12 位图（每字 24 字节，按 Unicode 码点升序排列便于二分查找）。
 """
 
+import re
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
@@ -28,14 +29,16 @@ FONT_CANDIDATES = [
 def collect_chars(repo_root: Path) -> list[str]:
     chars = set(BASE_CHARS)
     board_dir = repo_root / "main" / "boards" / "waveshare" / "esp32-s3-rlcd-4.2" / "managers"
+    # 仅扫描双引号字符串字面量内的中文字符，跳过代码注释以免膨胀字库 Flash 占用
+    str_pattern = re.compile(r'"((?:[^"\\]|\\.)*)"')
     for name in ("slot_engine.cc", "slot_renderer.cc"):
         path = board_dir / name
         if path.exists():
             text = path.read_text(encoding="utf-8", errors="ignore")
-            for ch in text:
-                if ord(ch) > 0x7F and ch not in ("\r", "\n", "\t", " "):
-                    chars.add(ch)
-    # 过滤掉纯空白与控制符，按 UTF-32 码点排序
+            for match in str_pattern.finditer(text):
+                for ch in match.group(1):
+                    if ord(ch) > 0x7F and ch not in ("\r", "\n", "\t", " "):
+                        chars.add(ch)
     filtered = sorted(c for c in chars if ord(c) >= 0x80)
     return filtered
 

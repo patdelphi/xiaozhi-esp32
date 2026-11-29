@@ -195,7 +195,7 @@ public:
 
     // 提取并清空待播放音效与脏标记
     std::vector<SlotSfxEvent> DrainSfxEvents();
-    bool ConsumeSaveDirty();
+    bool ConsumeSaveDirty(bool* out_urgent = nullptr);
     bool ConsumeRenderDirty();
     bool IsAnimating() const;
 
@@ -252,12 +252,13 @@ private:
 
     std::vector<SlotSfxEvent> sfx_queue_;
     bool save_dirty_ = false;
+    bool save_urgent_ = false;
     bool render_dirty_ = true;
 
     uint32_t NextRandom();
     void EmitSfx(SlotSfxEvent ev);
     void MarkRenderDirty();
-    void MarkSaveDirty();
+    void MarkSaveDirty(bool urgent = true);
     void PrepareIdleGrid();
     void PopulateVisualReel(int reel, int center_stop);
     void PrepareSpinTargets();

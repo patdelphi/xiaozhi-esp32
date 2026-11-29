@@ -51,8 +51,8 @@
 
 ## 3. 完成标准
 
-- [x] 主机端 `test_slot_engine` 所有单元测试与双机台 10 万次 RTP 校验（93%–99%）通过；`test_cast_server.py` `22/22` 通过。
+- [x] 主机端 `test_slot_engine` 所有单元测试与双机台 10 万次 RTP 校验（93%–99%）通过，`RLCD 400x300` 位打包与 LUT 15,000 字节比特级一致；`test_cast_server.py` `22/22` 通过。
 - [x] `BOOT` 按钮未注册任何 `OnLongPress`，且各界面顶部提示栏准确清晰。
-- [x] `make.bat build full` 在 ESP-IDF `v6.0.1` 下零错误构建，`flash_package\flash.bat -CheckOnly` 通过。
-- [ ] 烧录 `COM5` 后串口日志与运行态正常，未破坏首页、无线投屏与“你好小智”语音唤醒（当前 `COM5` 未连接，待插线烧录验证）。
-- [x] 代码干净提交并推送到 `origin/main`（无密钥或构建产物泄漏）。
+- [x] `make.bat build full` 在 ESP-IDF `v6.0.1` 下零错误构建（优化后 `xiaozhi.bin` 占 `2,776,976 B`，`ota_0` 剩余 `33%`），`flash_package\flash.bat -CheckOnly` 通过。
+- [x] `COM5` 烧录启动日志确认 `App 2.6.0`、`ESP-IDF v6.0.1`、`srmodels`（`wn9_nihaoxiaozhi_tts`）、Wi-Fi 自动重连、NTP 对时、`SlotManager` 按需就绪与 `CastServer` 推屏正常。
+- [x] 系统效率与资源优化全部完成（NVS 单 blob 12s 节流写盘、零拷贝单向量音效缓冲、空闲 `portMAX_DELAY` 零唤醒与按需初始化、`400x300` 免 LUT 高速位打包、字库裁剪到 314 字、扫描线三角形/圆形光栅化）并提交推送到 `origin/main`。

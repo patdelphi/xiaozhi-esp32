@@ -200,7 +200,7 @@ void RlcdDriver::RLCD_Display() {
 }
 
 bool RlcdDriver::RLCD_DisplayMono1Bit(const uint8_t *mono_buf, size_t len) {
-    if (!mono_buf || !DispBuffer || !PixelIndexLUT || !PixelBitLUT) {
+    if (!mono_buf || !DispBuffer) {
         ESP_LOGE(TAG, "1-bit 直写失败：缓冲区未初始化");
         return false;
     }
@@ -210,7 +210,42 @@ bool RlcdDriver::RLCD_DisplayMono1Bit(const uint8_t *mono_buf, size_t len) {
         return false;
     }
 
-    // 输入位图为行优先 MSB-first，每个字节高比特在左（1=白，0=黑）
+    if (width_ == 400 && height_ == 300) {
+        // 400x300 横屏高速路径：按 4 行成组直接位打包顺序写入 DispBuffer，免去 12 万次逆序 PSRAM LUT 查表
+        constexpr int row_bytes = 50;
+        constexpr int h4 = 75;
+        for (int block_y = 0; block_y < h4; ++block_y) {
+            const int y0 = 299 - (block_y << 2);
+            const uint8_t *r0 = mono_buf + y0 * row_bytes;
+            const uint8_t *r1 = r0 - row_bytes;
+            const uint8_t *r2 = r1 - row_bytes;
+            const uint8_t *r3 = r2 - row_bytes;
+            for (int bx = 0; bx < row_bytes; ++bx) {
+                const uint8_t b0 = r0[bx];
+                const uint8_t b1 = r1[bx];
+                const uint8_t b2 = r2[bx];
+                const uint8_t b3 = r3[bx];
+                const int out_base = (bx << 2) * h4 + block_y;
+                DispBuffer[out_base] = static_cast<uint8_t>(
+                    (b0 & 0xC0u) | ((b1 & 0xC0u) >> 2) | ((b2 & 0xC0u) >> 4) | (b3 >> 6));
+                DispBuffer[out_base + h4] = static_cast<uint8_t>(
+                    ((b0 & 0x30u) << 2) | (b1 & 0x30u) | ((b2 & 0x30u) >> 2) | ((b3 & 0x30u) >> 4));
+                DispBuffer[out_base + h4 * 2] = static_cast<uint8_t>(
+                    ((b0 & 0x0Cu) << 4) | ((b1 & 0x0Cu) << 2) | (b2 & 0x0Cu) | ((b3 & 0x0Cu) >> 2));
+                DispBuffer[out_base + h4 * 3] = static_cast<uint8_t>(
+                    (b0 << 6) | ((b1 & 0x03u) << 4) | ((b2 & 0x03u) << 2) | (b3 & 0x03u));
+            }
+        }
+        RLCD_Display();
+        return true;
+    }
+
+    if (!PixelIndexLUT || !PixelBitLUT) {
+        ESP_LOGE(TAG, "1-bit 直写失败：LUT 未初始化");
+        return false;
+    }
+
+    // 通用尺寸回退路径（输入位图为行优先 MSB-first，1=白，0=黑）
     const int row_bytes = width_ >> 3;
     for (int y = 0; y < height_; ++y) {
         const uint8_t *row_ptr = mono_buf + y * row_bytes;

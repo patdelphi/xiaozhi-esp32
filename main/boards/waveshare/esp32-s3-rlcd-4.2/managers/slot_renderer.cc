@@ -195,14 +195,40 @@ public:
         FillRect(x + w - thickness, y, thickness, h, white);
     }
 
+    void FillHLine(int x0, int x1, int y, bool white) {
+        if (y < clip_.y0 || y >= clip_.y1) return;
+        if (x0 > x1) std::swap(x0, x1);
+        const int left = std::max(clip_.x0, x0);
+        const int right = std::min(clip_.x1 - 1, x1);
+        if (left > right) return;
+        uint8_t* row = buf_ + y * SlotRenderer::kStrideBytes;
+        for (int px = left; px <= right; ++px) {
+            const uint8_t mask = static_cast<uint8_t>(0x80u >> (px & 7));
+            if (white) row[px >> 3] |= mask;
+            else row[px >> 3] &= static_cast<uint8_t>(~mask);
+        }
+    }
+
     void DrawCircle(int cx, int cy, int r, bool fill, bool white) {
+        if (fill) {
+            const int r2 = r * r + 1;
+            for (int dy = -r; dy <= r; ++dy) {
+                const int rem = r2 - dy * dy;
+                int dx = 0;
+                while ((dx + 1) * (dx + 1) <= rem) {
+                    ++dx;
+                }
+                FillHLine(cx - dx, cx + dx, cy + dy, white);
+            }
+            return;
+        }
+        const int r2_out = r * r + 1;
+        const int r2_in = (r > 0) ? (r - 1) * (r - 1) : 0;
         for (int dy = -r; dy <= r; ++dy) {
             for (int dx = -r; dx <= r; ++dx) {
                 const int d2 = dx * dx + dy * dy;
-                if (fill) {
-                    if (d2 <= r * r + 1) SetPixel(cx + dx, cy + dy, white);
-                } else {
-                    if (d2 <= r * r + 1 && d2 >= (r - 1) * (r - 1)) SetPixel(cx + dx, cy + dy, white);
+                if (d2 <= r2_out && d2 >= r2_in) {
+                    SetPixel(cx + dx, cy + dy, white);
                 }
             }
         }
@@ -234,23 +260,28 @@ public:
         }
     }
 
+    // 水平扫描线三角形填充（替代逐像素三叉积遍历）
     void DrawTriangleFilled(int x0, int y0, int x1, int y1, int x2, int y2, bool white) {
-        int min_y = std::min({y0, y1, y2});
-        int max_y = std::max({y0, y1, y2});
-        int min_x = std::min({x0, x1, x2});
-        int max_x = std::max({x0, x1, x2});
-        auto edge = [](int ax, int ay, int bx, int by, int cx, int cy) {
-            return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
-        };
-        for (int py = min_y; py <= max_y; ++py) {
-            for (int px = min_x; px <= max_x; ++px) {
-                int w0 = edge(x0, y0, x1, y1, px, py);
-                int w1 = edge(x1, y1, x2, y2, px, py);
-                int w2 = edge(x2, y2, x0, y0, px, py);
-                if ((w0 >= 0 && w1 >= 0 && w2 >= 0) || (w0 <= 0 && w1 <= 0 && w2 <= 0)) {
-                    SetPixel(px, py, white);
-                }
+        if (y0 > y1) { std::swap(x0, x1); std::swap(y0, y1); }
+        if (y1 > y2) { std::swap(x1, x2); std::swap(y1, y2); }
+        if (y0 > y1) { std::swap(x0, x1); std::swap(y0, y1); }
+        if (y0 == y2) {
+            FillHLine(std::min({x0, x1, x2}), std::max({x0, x1, x2}), y0, white);
+            return;
+        }
+        const int total_h = y2 - y0;
+        for (int i = 0; i <= total_h; ++i) {
+            const int y = y0 + i;
+            const bool second_half = (i > (y1 - y0)) || (y1 == y0);
+            const int seg_h = second_half ? (y2 - y1) : (y1 - y0);
+            const int ax = x0 + ((x2 - x0) * i) / total_h;
+            int bx = x0;
+            if (second_half) {
+                bx = seg_h ? (x1 + ((x2 - x1) * (i - (y1 - y0))) / seg_h) : x1;
+            } else {
+                bx = seg_h ? (x0 + ((x1 - x0) * i) / seg_h) : x0;
             }
+            FillHLine(ax, bx, y, white);
         }
     }
 
