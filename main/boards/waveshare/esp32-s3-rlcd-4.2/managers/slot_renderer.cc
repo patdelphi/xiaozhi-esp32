@@ -537,37 +537,61 @@ void DrawHudBar(Canvas& c, const SlotEngine& engine) {
     c.FillRect(0, 49, SlotRenderer::kWidth, 1, kBlack);
 
     char buf[48];
-    // 1. 余额 BAL
+    // 1. 余额 BAL（5 位数以上自动缩小字号或缩写，防止与 BET 重叠）
     c.DrawText(6, 26, "BAL", kBlack, 1);
-    std::snprintf(buf, sizeof(buf), "%ld", static_cast<long>(engine.display_balance()));
-    c.DrawText(28, 28, buf, kBlack, 2);
+    const int32_t disp_bal = engine.display_balance();
+    if (disp_bal >= 10000000) {
+        std::snprintf(buf, sizeof(buf), "%.1fM", static_cast<double>(disp_bal) / 1000000.0);
+        c.DrawText(28, 30, buf, kBlack, 1);
+    } else if (disp_bal >= 100000) {
+        std::snprintf(buf, sizeof(buf), "%ld", static_cast<long>(disp_bal));
+        c.DrawText(28, 30, buf, kBlack, 1);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%ld", static_cast<long>(disp_bal));
+        c.DrawText(28, 28, buf, kBlack, 2);
+    }
 
     // 2. 押注 BET（或 FREE 免费旋转剩余）
     if (engine.machine_type() == SlotMachineType::kVegas5Line && engine.free_spins() > 0) {
-        c.FillRect(126, 26, 86, 19, kBlack);
+        c.FillRect(126, 26, 84, 19, kBlack);
         std::snprintf(buf, sizeof(buf), "FREE:%u", static_cast<unsigned>(engine.free_spins()));
-        c.DrawTextCentered(169, 30, buf, kWhite, 1);
+        c.DrawTextCentered(168, 30, buf, kWhite, 1);
     } else {
         c.DrawText(128, 26, "BET", kBlack, 1);
         std::snprintf(buf, sizeof(buf), "%d", engine.effective_bet());
         c.DrawText(150, 28, buf, kBlack, 2);
     }
 
-    // 3. 本局中奖或最高记录
+    // 3. 本局中奖或最高记录（大额派彩自动缩小字号，避免撞上 AUTO 徽章）
     if (engine.last_win() > 0 && engine.state() == SlotState::kWinShow) {
         c.DrawText(214, 26, "WIN", kBlack, 1);
-        std::snprintf(buf, sizeof(buf), "+%ld", static_cast<long>(engine.last_win()));
-        c.DrawText(236, 28, buf, kBlack, 2);
+        const int32_t lw = engine.last_win();
+        if (lw >= 10000000) {
+            std::snprintf(buf, sizeof(buf), "+%.1fM", static_cast<double>(lw) / 1000000.0);
+            c.DrawText(236, 30, buf, kBlack, 1);
+        } else if (lw >= 10000) {
+            std::snprintf(buf, sizeof(buf), "+%ld", static_cast<long>(lw));
+            c.DrawText(236, 30, buf, kBlack, 1);
+        } else {
+            std::snprintf(buf, sizeof(buf), "+%ld", static_cast<long>(lw));
+            c.DrawText(236, 28, buf, kBlack, 2);
+        }
     } else {
         c.DrawText(214, 30, "TOP", kBlack, 1);
-        std::snprintf(buf, sizeof(buf), "%ld", static_cast<long>(engine.peak_balance()));
+        const int32_t peak = engine.peak_balance();
+        if (peak >= 10000000) {
+            std::snprintf(buf, sizeof(buf), "%.1fM", static_cast<double>(peak) / 1000000.0);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%ld", static_cast<long>(peak));
+        }
         c.DrawText(236, 30, buf, kBlack, 1);
     }
 
-    // 4. AUTO 徽章
+    // 4. AUTO 徽章（激活时显示本轮剩余自动次数，50 局自动保护一目了然）
     if (engine.auto_spin()) {
         c.FillRect(318, 26, 38, 18, kBlack);
-        c.DrawTextCentered(337, 30, "AUTO", kWhite, 1);
+        std::snprintf(buf, sizeof(buf), "A:%d", engine.auto_spins_left());
+        c.DrawTextCentered(337, 30, buf, kWhite, 1);
     } else {
         c.DrawRect(318, 26, 38, 18, 1, kBlack);
         c.DrawTextCentered(337, 30, "AUTO", kBlack, 1);
@@ -838,6 +862,27 @@ void DrawBottomTicker(Canvas& c, const SlotEngine& engine) {
     c.DrawTextCentered(35, 277, mode_tag, kWhite, 1);
 
     c.SetClip(70, 268, 324, 30);
+    // 多线同时中奖时，随高亮线路同步播报当前高亮线明细与总派彩
+    if (engine.state() == SlotState::kWinShow && engine.line_wins().size() > 1) {
+        const int idx = engine.active_win_highlight_index();
+        if (idx >= 0 && idx < static_cast<int>(engine.line_wins().size())) {
+            const auto& w = engine.line_wins()[idx];
+            char dyn_buf[96];
+            if (w.is_scatter) {
+                std::snprintf(dyn_buf, sizeof(dyn_buf), "SCATTER %dx +%ld (总+%ld)",
+                              w.count, static_cast<long>(w.payout), static_cast<long>(engine.last_win()));
+            } else {
+                static constexpr const char* kLineShapes[5] = {"中", "上", "下", "V", "倒V"};
+                const char* shape = (w.line_index >= 1 && w.line_index <= 5) ? kLineShapes[w.line_index - 1] : "?";
+                std::snprintf(dyn_buf, sizeof(dyn_buf), "L%d(%s) %sx%d +%ld (总+%ld)",
+                              w.line_index, shape, SlotEngine::SymbolName(w.symbol), w.count,
+                              static_cast<long>(w.payout), static_cast<long>(engine.last_win()));
+            }
+            c.DrawText(72, 277, dyn_buf, kBlack, 1);
+            c.ResetClip();
+            return;
+        }
+    }
     c.DrawText(72, 277, engine.status_message().c_str(), kBlack, 1);
     c.ResetClip();
 }
@@ -861,13 +906,13 @@ void DrawMenuOverlay(Canvas& c, const SlotEngine& engine) {
     std::snprintf(sfx_str, sizeof(sfx_str), "游戏音效: %s", engine.sfx_enabled() ? "开启" : "静音");
 
     const char* labels[SlotEngine::kMenuCount] = {
-        "退出回小智首页",
-        "切到无线投屏页",
+        sfx_str,
         machine_str,
         auto_str,
-        sfx_str,
         "新开一局 (重置 1000)",
         "查看赔率与规则说明",
+        "退出回小智首页",
+        "切到无线投屏页",
         "返回老虎机游戏",
     };
 

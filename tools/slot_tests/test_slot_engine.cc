@@ -208,19 +208,25 @@ void TestBalanceZeroBankruptAndControls() {
         engine.OnBootClick();  // 关闭自动拉杆
     }
 
-    // 验证 KEY 长按打开菜单 -> 切出回首页返回动作 kExitHome
+    // 验证 KEY 长按打开菜单 -> 第 0 项直接开关音效 -> 第 5 项回首页 -> 第 6 项切投屏
     engine.OnKeyLongPress();
     assert(engine.overlay() == SlotOverlay::kMenu);
     assert(!engine.auto_spin());
+    const bool prev_sfx = engine.sfx_enabled();
+    assert(engine.OnBootClick() == SlotMenuAction::kNone);
+    assert(engine.sfx_enabled() == !prev_sfx);
+    assert(engine.OnBootClick() == SlotMenuAction::kNone);
+    assert(engine.sfx_enabled() == prev_sfx);
+
+    for (int i = 0; i < 5; ++i) engine.OnKeyClick();
     assert(engine.OnBootClick() == SlotMenuAction::kExitHome);
     assert(engine.overlay() == SlotOverlay::kNone);
 
-    // 测试菜单第 2 项切到投屏 kExitCast
     engine.OnKeyLongPress();
-    engine.OnKeyClick();
+    for (int i = 0; i < 6; ++i) engine.OnKeyClick();
     assert(engine.OnBootClick() == SlotMenuAction::kExitCast);
 
-    std::printf("[PASS] 资金归零、破产重开、免费旋转防剧透与按键状态机测试\n");
+    std::printf("[PASS] 资金归零、破产重开、免费旋转防剧透与菜单顺手按键测试\n");
 }
 
 void TestMonteCarloRtp() {
@@ -356,6 +362,98 @@ void TestFastBitPackerParity() {
     std::printf("[PASS] RLCD 400x300 高速位打包与 LUT 15,000 字节比特级完全一致\n");
 }
 
+void TestSmoothLandingAndAutoSpinGuard() {
+    // 1. 验证 777 听牌悬念（前两轴停在 7）与 5 线完整 50ms 步进落点精确且无任何负向回缩
+    auto verify_machine = [](SlotMachineType type, uint32_t stop_seq0, uint32_t stop_seq1) {
+        int idx = 0;
+        SlotEngine eng([&idx, stop_seq0, stop_seq1]() -> uint32_t {
+            const int k = idx++;
+            if (k == 0) return stop_seq0;
+            if (k == 1) return stop_seq1;
+            return static_cast<uint32_t>(k * 5);
+        });
+        if (type == SlotMachineType::kVegas5Line) {
+            eng.OnKeyDoubleClick();
+        }
+        assert(eng.StartSpin());
+        std::array<int, 5> prev_stop{};
+        std::array<float, 5> prev_scroll{};
+        for (int r = 0; r < eng.reel_count(); ++r) {
+            prev_stop[r] = eng.reels()[r].stop_index;
+            prev_scroll[r] = eng.reels()[r].scroll_px;
+        }
+
+        int total_ms = 0;
+        while ((eng.state() == SlotState::kLeverPull || eng.state() == SlotState::kSpinning) &&
+               total_ms < 5000) {
+            eng.Tick(50);
+            total_ms += 50;
+            for (int r = 0; r < eng.reel_count(); ++r) {
+                const auto& rv = eng.reels()[r];
+                assert(rv.overshoot_px >= 0.0f);  // 绝不反向拉回
+                if (rv.spinning) {
+                    const int d = (prev_stop[r] - rv.stop_index + SlotEngine::kStripLen) % SlotEngine::kStripLen;
+                    // 单调向下滚：要么同格内 scroll_px 不减，要么跨格后 stop_index 递减
+                    if (d == 0) {
+                        assert(rv.scroll_px >= prev_scroll[r] - 0.001f);
+                    }
+                    prev_stop[r] = rv.stop_index;
+                    prev_scroll[r] = rv.scroll_px;
+                }
+            }
+        }
+        assert(eng.state() == SlotState::kWinShow);
+        assert(total_ms < 3500);
+        // 验证每一列最终中心行符号完全等于 target_grid_[r][1]，没有任何最后切格跳变
+        for (int r = 0; r < eng.reel_count(); ++r) {
+            assert(eng.reels()[r].vis[1] == eng.target_grid()[r][1]);
+            assert(eng.reels()[r].scroll_px == 0.0f);
+        }
+    };
+
+    // Classic 777 条带0 index=8 为 S_7，条带1 index=9 为 S_7 -> 必出听牌悬念
+    verify_machine(SlotMachineType::kClassic777, 8u, 9u);
+    verify_machine(SlotMachineType::kVegas5Line, 4u, 11u);
+    std::printf("[PASS] 滚轮单调步进落位（含听牌减速与单向阻尼、零回退跳帧）测试\n");
+
+    // 2. 验证 50 局自动拉杆护电上限：连续付费 50 局后自动停止
+    uint64_t seed = 0x123456789ABCDEF0ULL;
+    SlotEngine batch([&seed]() -> uint32_t {
+        seed ^= seed >> 12;
+        seed ^= seed << 25;
+        seed ^= seed >> 27;
+        return static_cast<uint32_t>(seed);
+    });
+    SlotSaveState s = batch.ExportState();
+    s.balance = 100000;
+    s.machine_type = static_cast<uint8_t>(SlotMachineType::kClassic777);
+    s.bet_index_777 = 0;
+    batch.LoadState(s);
+    batch.OnBootDoubleClick();  // 启动自动 50 局，同时开启第 1 局
+    assert(batch.auto_spin());
+    assert(batch.auto_spins_left() == 49);
+
+    auto finish_win_show = [](SlotEngine& e) {
+        for (int t = 0; t < 15 && e.state() == SlotState::kWinShow; ++t) {
+            e.Tick(200);
+        }
+    };
+
+    for (int i = 0; i < 49; ++i) {
+        batch.QuickStop();
+        finish_win_show(batch);
+        assert(batch.auto_spin());
+    }
+    // 第 50 局急停并播完结算后，必须自动停止
+    assert(batch.auto_spins_left() == 0);
+    batch.QuickStop();
+    finish_win_show(batch);
+    assert(!batch.auto_spin());
+    assert(batch.state() == SlotState::kIdle);
+    assert(batch.total_spins() == 50);
+    std::printf("[PASS] 自动拉杆 50 局护电上限停止测试\n");
+}
+
 }  // namespace
 
 int main() {
@@ -364,5 +462,6 @@ int main() {
     TestBalanceZeroBankruptAndControls();
     TestMonteCarloRtp();
     TestFastBitPackerParity();
+    TestSmoothLandingAndAutoSpinGuard();
     return 0;
 }

@@ -95,6 +95,7 @@ int EstimateSfxDurationMs(SlotSfxEvent ev) {
         case SlotSfxEvent::kStop:        return 45;
         case SlotSfxEvent::kUiClick:
         case SlotSfxEvent::kTick:
+        case SlotSfxEvent::kCoinTick:
         default:                         return 25;
     }
 }
@@ -112,6 +113,9 @@ std::vector<int16_t> BuildSfxPcm(SlotSfxEvent ev, int sample_rate, bool prepend_
     switch (ev) {
         case SlotSfxEvent::kUiClick:
             AppendTone(pcm, sample_rate, 1100.0f, 1300.0f, 22, 4200, WaveShape::kTriangle);
+            break;
+        case SlotSfxEvent::kCoinTick:
+            AppendTone(pcm, sample_rate, 1568.0f, 1760.0f, 18, 3400, WaveShape::kSquare);
             break;
         case SlotSfxEvent::kLever:
             AppendTone(pcm, sample_rate, 360.0f, 140.0f, 45, 5800, WaveShape::kSquare);
@@ -378,6 +382,7 @@ void SlotManager::PlaySynthesizedSfx(const std::vector<SlotSfxEvent>& events) {
             case SlotSfxEvent::kLever:
             case SlotSfxEvent::kStop:
             case SlotSfxEvent::kUiClick:
+            case SlotSfxEvent::kCoinTick:
                 return 1;
             case SlotSfxEvent::kTick:
             default:

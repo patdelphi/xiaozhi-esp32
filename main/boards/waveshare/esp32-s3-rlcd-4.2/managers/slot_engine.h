@@ -67,6 +67,7 @@ enum class SlotSfxEvent : uint8_t {
     kFreeTrigger = 6,
     kBankrupt = 7,
     kUiClick = 8,
+    kCoinTick = 9,
 };
 
 // 单条中奖线路明细
@@ -111,6 +112,7 @@ public:
     static constexpr int kNumPaylines = 5;
     static constexpr int kStripLen = 32;
     static constexpr int kMenuCount = 8;
+    static constexpr int kAutoSpinMaxBatch = 50;
 
     static constexpr std::array<int, 4> kClassicBets = {10, 20, 50, 100};
     static constexpr std::array<int, 4> kVegasTotalBets = {25, 50, 100, 250};
@@ -180,6 +182,7 @@ public:
     int32_t last_bet() const { return last_bet_; }
     bool last_spin_was_free() const { return last_spin_was_free_; }
     bool auto_spin() const { return auto_spin_; }
+    int auto_spins_left() const { return auto_spins_left_; }
     bool sfx_enabled() const { return sfx_enabled_; }
     bool is_big_win() const { return big_win_; }
     bool is_near_miss_active() const { return near_miss_active_; }
@@ -224,20 +227,25 @@ private:
     uint8_t bet_index_777_ = 1;
     uint8_t bet_index_5line_ = 0;
     bool auto_spin_ = false;
+    int auto_spins_left_ = 0;
     bool sfx_enabled_ = true;
 
     int32_t last_bet_ = 0;
     int32_t last_win_ = 0;
+    int32_t win_start_balance_ = kInitialBalance;
     bool last_spin_was_free_ = false;
     bool big_win_ = false;
     bool near_miss_active_ = false;
     std::string status_message_;
     std::vector<SlotLineWin> line_wins_;
 
-    // 滚轮与动画计时
+    // 滚轮与动画计时（采用单调累计像素位置确保精确落点且零回退跳帧）
     std::array<int, kMaxReels> target_stops_{};
     std::array<int, kMaxReels> visual_stops_{};
-    std::array<uint32_t, kMaxReels> reel_stop_ms_{};
+    std::array<int, kMaxReels> reel_start_stop_{};
+    std::array<float, kMaxReels> reel_pos_px_{};
+    std::array<float, kMaxReels> reel_target_px_{};
+    std::array<float, kMaxReels> reel_base_speed_{};
     std::array<bool, kMaxReels> reel_stopped_{};
     std::array<uint32_t, kMaxReels> reel_bounce_ms_{};
     std::array<std::array<SlotSymbol, kRows>, kMaxReels> target_grid_{};
@@ -247,6 +255,7 @@ private:
     uint32_t auto_wait_ms_ = 0;
     uint32_t win_show_duration_ms_ = 0;
     uint32_t tick_sfx_accum_ms_ = 0;
+    uint32_t coin_tick_accum_ms_ = 0;
     uint32_t anim_clock_ms_ = 0;
     float lever_progress_ = 0.0f;
 

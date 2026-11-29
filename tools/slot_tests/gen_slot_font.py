@@ -26,17 +26,48 @@ FONT_CANDIDATES = [
 ]
 
 
+def extract_string_literals(text: str) -> list[str]:
+    """按 C/C++ 词法扫描源码，准确提取双引号字符串字面量（跳过 // 与 /* */ 注释中的引号）。"""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif c == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2
+        elif c == '"':
+            i += 1
+            buf: list[str] = []
+            while i < n and text[i] != '"':
+                if text[i] == "\\" and i + 1 < n:
+                    buf.append(text[i : i + 2])
+                    i += 2
+                else:
+                    buf.append(text[i])
+                    i += 1
+            i += 1
+            out.append("".join(buf))
+        else:
+            i += 1
+    return out
+
+
 def collect_chars(repo_root: Path) -> list[str]:
     chars = set(BASE_CHARS)
     board_dir = repo_root / "main" / "boards" / "waveshare" / "esp32-s3-rlcd-4.2" / "managers"
-    # 仅扫描双引号字符串字面量内的中文字符，跳过代码注释以免膨胀字库 Flash 占用
-    str_pattern = re.compile(r'"((?:[^"\\]|\\.)*)"')
     for name in ("slot_engine.cc", "slot_renderer.cc"):
         path = board_dir / name
         if path.exists():
             text = path.read_text(encoding="utf-8", errors="ignore")
-            for match in str_pattern.finditer(text):
-                for ch in match.group(1):
+            for lit in extract_string_literals(text):
+                for ch in lit:
                     if ord(ch) > 0x7F and ch not in ("\r", "\n", "\t", " "):
                         chars.add(ch)
     filtered = sorted(c for c in chars if ord(c) >= 0x80)

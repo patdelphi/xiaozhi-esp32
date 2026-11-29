@@ -214,6 +214,7 @@ void SlotEngine::LoadState(const SlotSaveState& save) {
     bet_index_777_ = std::min<uint8_t>(save.bet_index_777, 3);
     bet_index_5line_ = std::min<uint8_t>(save.bet_index_5line, 3);
     auto_spin_ = save.auto_spin;
+    auto_spins_left_ = auto_spin_ ? kAutoSpinMaxBatch : 0;
     sfx_enabled_ = save.sfx_enabled;
 
     state_ = SlotState::kIdle;
@@ -550,17 +551,32 @@ void SlotEngine::PrepareSpinTargets() {
     pending_free_award_ = static_cast<uint16_t>(std::max(0, awarded_free));
     big_win_ = (last_bet_ > 0 && last_win_ >= last_bet_ * 10);
 
-    // 逐列停轮时刻：850ms + reel * 260ms，最后一轴听牌额外延迟 +420ms
+    // 按当前 visual_stops_[r] 计算向下单调滚至 target_stops_[r] 的精确格数，彻底杜绝停轮回退跳帧
+    constexpr int cell_h = 58;
     for (int r = 0; r < n_reels; ++r) {
-        uint32_t t = 850u + static_cast<uint32_t>(r) * 260u;
+        const int start_stop = ((visual_stops_[r] % kStripLen) + kStripLen) % kStripLen;
+        const int delta = (start_stop - target_stops_[r] + kStripLen) % kStripLen;
+        int min_steps = 12 + r * 4;
         if (r == n_reels - 1 && near_miss_active_) {
-            t += 420u;
+            min_steps += 4;
         }
-        reel_stop_ms_[r] = t;
+        int steps = delta;
+        while (steps < min_steps) {
+            steps += kStripLen;
+        }
+
+        const float total_px = static_cast<float>(steps * cell_h);
+        const float target_dur_s = 0.75f + static_cast<float>(r) * 0.25f;
+
+        reel_start_stop_[r] = start_stop;
+        reel_pos_px_[r] = 0.0f;
+        reel_target_px_[r] = total_px;
+        reel_base_speed_[r] = std::max(580.0f, total_px / target_dur_s);
         reel_stopped_[r] = false;
         reel_bounce_ms_[r] = 0;
         reels_[r].spinning = true;
         reels_[r].tension = false;
+        reels_[r].scroll_px = 0.0f;
         reels_[r].overshoot_px = 0.0f;
     }
 }
@@ -606,10 +622,14 @@ bool SlotEngine::StartSpin() {
     }
 
     total_spins_++;
+    if (auto_spin_ && !last_spin_was_free_ && auto_spins_left_ > 0) {
+        auto_spins_left_--;
+    }
     PrepareSpinTargets();
 
     state_elapsed_ms_ = 0;
     tick_sfx_accum_ms_ = 0;
+    coin_tick_accum_ms_ = 0;
     auto_wait_ms_ = 0;
     lever_progress_ = 0.0f;
 
@@ -648,6 +668,8 @@ void SlotEngine::FinishAllReelsAndEnterWinShow() {
         pending_free_award_ = 0;
     }
 
+    win_start_balance_ = balance_;
+    coin_tick_accum_ms_ = 0;
     if (last_win_ > 0) {
         balance_ += last_win_;
         if (balance_ > peak_balance_) {
@@ -744,11 +766,33 @@ void SlotEngine::Tick(uint32_t dt_ms) {
         const int n_reels = reel_count();
         // 与 slot_renderer.cc 中两种机台单格高度保持一致 (58 px)
         constexpr int cell_h = 58;
+        constexpr float kDecelZonePx = 116.0f;     // 普通末段 2 格平滑减速区
+        constexpr float kTensionZonePx = 232.0f;   // 听牌悬念最后 4 格慢转悬停感
         bool all_settled = true;
 
         for (int r = 0; r < n_reels; ++r) {
             if (!reel_stopped_[r]) {
-                if (state_elapsed_ms_ >= reel_stop_ms_[r]) {
+                all_settled = false;
+                const float remaining_px = reel_target_px_[r] - reel_pos_px_[r];
+                float speed = reel_base_speed_[r];
+                if (reels_[r].tension) {
+                    if (remaining_px < kTensionZonePx) {
+                        const float ratio = std::clamp(remaining_px / kTensionZonePx, 0.0f, 1.0f);
+                        speed = 150.0f + (360.0f - 150.0f) * ratio;
+                    } else {
+                        speed = std::min(speed, 540.0f);
+                    }
+                } else if (remaining_px < kDecelZonePx) {
+                    const float ratio = std::clamp(remaining_px / kDecelZonePx, 0.0f, 1.0f);
+                    speed = 220.0f + (reel_base_speed_[r] - 220.0f) * ratio;
+                }
+
+                reel_pos_px_[r] = std::min(
+                    reel_target_px_[r],
+                    reel_pos_px_[r] + speed * (static_cast<float>(dt_ms) / 1000.0f));
+
+                if (reel_pos_px_[r] >= reel_target_px_[r] - 0.01f) {
+                    reel_pos_px_[r] = reel_target_px_[r];
                     reel_stopped_[r] = true;
                     reel_bounce_ms_[r] = 0;
                     visual_stops_[r] = target_stops_[r];
@@ -756,7 +800,7 @@ void SlotEngine::Tick(uint32_t dt_ms) {
                     reels_[r].spinning = false;
                     reels_[r].tension = false;
                     reels_[r].scroll_px = 0.0f;
-                    reels_[r].overshoot_px = 6.0f;
+                    reels_[r].overshoot_px = 3.0f;
                     EmitSfx(SlotSfxEvent::kStop);
 
                     // 倒数第二轴停稳且最后一轴有听牌悬念时，触发悬念提示音与慢转标记
@@ -765,24 +809,23 @@ void SlotEngine::Tick(uint32_t dt_ms) {
                         status_message_ = "听牌悬念! 关注最后一轴...";
                         EmitSfx(SlotSfxEvent::kTension);
                     }
-                    all_settled = false;
                 } else {
-                    all_settled = false;
-                    const float speed_px_per_s = reels_[r].tension ? 220.0f : 680.0f;
-                    reels_[r].scroll_px += speed_px_per_s * (static_cast<float>(dt_ms) / 1000.0f);
-                    while (reels_[r].scroll_px >= static_cast<float>(cell_h)) {
-                        reels_[r].scroll_px -= static_cast<float>(cell_h);
-                        visual_stops_[r] = (visual_stops_[r] - 1 + kStripLen) % kStripLen;
-                        PopulateVisualReel(r, visual_stops_[r]);
+                    const int passed = static_cast<int>(reel_pos_px_[r] / static_cast<float>(cell_h));
+                    const int new_stop = (reel_start_stop_[r] - (passed % kStripLen) + kStripLen) % kStripLen;
+                    if (new_stop != visual_stops_[r]) {
+                        visual_stops_[r] = new_stop;
+                        PopulateVisualReel(r, new_stop);
                     }
+                    reels_[r].scroll_px = reel_pos_px_[r] - static_cast<float>(passed * cell_h);
                 }
             } else {
-                // 停轮后 160ms 阻尼回弹
-                if (reel_bounce_ms_[r] < 160u) {
+                // 单向阻尼落定 110ms（仅从 +3px 平滑回到 0，绝不反向回缩）
+                if (reel_bounce_ms_[r] < 110u) {
                     all_settled = false;
                     reel_bounce_ms_[r] += dt_ms;
-                    const float p = std::min(1.0f, static_cast<float>(reel_bounce_ms_[r]) / 160.0f);
-                    reels_[r].overshoot_px = 6.0f * (1.0f - p) * std::cos(p * 3.14159f * 1.5f);
+                    const float p = std::min(1.0f, static_cast<float>(reel_bounce_ms_[r]) / 110.0f);
+                    const float inv = 1.0f - p;
+                    reels_[r].overshoot_px = 3.0f * inv * inv;
                 } else {
                     reels_[r].overshoot_px = 0.0f;
                 }
@@ -799,24 +842,46 @@ void SlotEngine::Tick(uint32_t dt_ms) {
     if (state_ == SlotState::kWinShow) {
         state_elapsed_ms_ += dt_ms;
 
-        // 余额数字平滑递增动画
-        if (display_balance_ < balance_) {
-            const int32_t diff = balance_ - display_balance_;
-            const int32_t step = std::max<int32_t>(1, diff / 4);
-            display_balance_ = std::min<int32_t>(balance_, display_balance_ + step);
+        // 余额数字按匀速节拍递增，大奖叠加清脆数币音效
+        if (last_win_ > 0 && display_balance_ < balance_) {
+            const uint32_t count_dur = big_win_ ? 950u : 380u;
+            const float ratio = std::min(1.0f, static_cast<float>(state_elapsed_ms_) / static_cast<float>(count_dur));
+            const int32_t target_disp =
+                win_start_balance_ + static_cast<int32_t>(static_cast<float>(last_win_) * ratio);
+            if (state_elapsed_ms_ >= count_dur) {
+                display_balance_ = balance_;
+            } else if (target_disp > display_balance_) {
+                display_balance_ = std::min<int32_t>(balance_, target_disp);
+            }
+            if (big_win_ && display_balance_ < balance_ && state_elapsed_ms_ >= 420u) {
+                coin_tick_accum_ms_ += dt_ms;
+                if (coin_tick_accum_ms_ >= 140u) {
+                    coin_tick_accum_ms_ = 0;
+                    EmitSfx(SlotSfxEvent::kCoinTick);
+                }
+            }
             MarkRenderDirty();
         } else if (big_win_) {
             // 大奖金币雨下落维持 20 FPS 流畅刷新
             MarkRenderDirty();
         } else if (last_win_ > 0 && (state_elapsed_ms_ % 200u) < dt_ms) {
-            // 普通中奖闪烁刷新
+            // 普通中奖闪烁及多线明细轮播刷新
             MarkRenderDirty();
         }
 
         if (state_elapsed_ms_ >= win_show_duration_ms_) {
             display_balance_ = balance_;
-            if (auto_spin_ && (balance_ > 0 || free_spins_ > 0)) {
+            if (auto_spin_ && (free_spins_ > 0 || (balance_ > 0 && auto_spins_left_ > 0))) {
                 StartSpin();
+                return;
+            }
+            if (auto_spin_ && balance_ > 0 && auto_spins_left_ <= 0) {
+                auto_spin_ = false;
+                auto_spins_left_ = 0;
+                state_ = SlotState::kIdle;
+                status_message_ = "自动50局已完成，双击BOOT继续";
+                MarkRenderDirty();
+                MarkSaveDirty(true);
                 return;
             }
             if (balance_ == 0 && free_spins_ == 0) {
@@ -868,6 +933,7 @@ void SlotEngine::NewGame() {
     last_bet_ = 0;
     big_win_ = false;
     auto_spin_ = false;
+    auto_spins_left_ = 0;
     line_wins_.clear();
     overlay_ = SlotOverlay::kNone;
     state_ = SlotState::kIdle;
@@ -881,6 +947,7 @@ void SlotEngine::NewGame() {
 void SlotEngine::OnLeavePage() {
     if (auto_spin_) {
         auto_spin_ = false;
+        auto_spins_left_ = 0;
         auto_wait_ms_ = 0;
         MarkSaveDirty();
     }
@@ -923,6 +990,7 @@ void SlotEngine::ToggleAutoSpin() {
         return;
     }
     auto_spin_ = !auto_spin_;
+    auto_spins_left_ = auto_spin_ ? kAutoSpinMaxBatch : 0;
     auto_wait_ms_ = 0;
     if (auto_spin_ && (state_ == SlotState::kIdle || state_ == SlotState::kWinShow)) {
         StartSpin();
@@ -944,39 +1012,41 @@ void SlotEngine::ToggleSfx() {
 
 SlotMenuAction SlotEngine::ExecuteMenuSelection() {
     switch (menu_cursor_) {
-        case 0:  // 退出回小智首页
-            overlay_ = SlotOverlay::kNone;
-            auto_spin_ = false;
-            EmitSfx(SlotSfxEvent::kUiClick);
-            MarkRenderDirty();
-            MarkSaveDirty();
-            return SlotMenuAction::kExitHome;
-        case 1:  // 切到无线投屏
-            overlay_ = SlotOverlay::kNone;
-            auto_spin_ = false;
-            EmitSfx(SlotSfxEvent::kUiClick);
-            MarkRenderDirty();
-            MarkSaveDirty();
-            return SlotMenuAction::kExitCast;
-        case 2:  // 切换机台
+        case 0:  // 游戏音效开关（常用开关置顶：长按KEY+短按BOOT两步静音）
+            ToggleSfx();
+            return SlotMenuAction::kNone;
+        case 1:  // 切换机台
             overlay_ = SlotOverlay::kNone;
             SwitchMachine();
             return SlotMenuAction::kNone;
-        case 3:  // 自动拉杆开关
+        case 2:  // 自动拉杆开关
             overlay_ = SlotOverlay::kNone;
             ToggleAutoSpin();
             return SlotMenuAction::kNone;
-        case 4:  // 音效开关
-            ToggleSfx();
-            return SlotMenuAction::kNone;
-        case 5:  // 新开一局 (1000)
+        case 3:  // 新开一局 (1000)
             NewGame();
             return SlotMenuAction::kNone;
-        case 6:  // 查看赔率表
+        case 4:  // 查看赔率表
             overlay_ = SlotOverlay::kPaytable;
             EmitSfx(SlotSfxEvent::kUiClick);
             MarkRenderDirty();
             return SlotMenuAction::kNone;
+        case 5:  // 退出回小智首页
+            overlay_ = SlotOverlay::kNone;
+            auto_spin_ = false;
+            auto_spins_left_ = 0;
+            EmitSfx(SlotSfxEvent::kUiClick);
+            MarkRenderDirty();
+            MarkSaveDirty();
+            return SlotMenuAction::kExitHome;
+        case 6:  // 切到无线投屏
+            overlay_ = SlotOverlay::kNone;
+            auto_spin_ = false;
+            auto_spins_left_ = 0;
+            EmitSfx(SlotSfxEvent::kUiClick);
+            MarkRenderDirty();
+            MarkSaveDirty();
+            return SlotMenuAction::kExitCast;
         case 7:  // 返回游戏
         default:
             overlay_ = (balance_ == 0 && free_spins_ == 0) ? SlotOverlay::kBankrupt : SlotOverlay::kNone;
@@ -1008,6 +1078,7 @@ SlotMenuAction SlotEngine::OnBootClick() {
 
     if (auto_spin_) {
         auto_spin_ = false;
+        auto_spins_left_ = 0;
         EmitSfx(SlotSfxEvent::kUiClick);
         MarkRenderDirty();
         MarkSaveDirty();
@@ -1068,6 +1139,7 @@ void SlotEngine::OnKeyLongPress() {
         FinishAllReelsAndEnterWinShow();
     }
     auto_spin_ = false;
+    auto_spins_left_ = 0;
     menu_cursor_ = 0;
     overlay_ = SlotOverlay::kMenu;
     EmitSfx(SlotSfxEvent::kUiClick);
