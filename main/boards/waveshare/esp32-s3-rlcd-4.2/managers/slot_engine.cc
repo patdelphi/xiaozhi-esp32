@@ -215,6 +215,7 @@ void SlotEngine::LoadState(const SlotSaveState& save) {
 
     state_ = SlotState::kIdle;
     overlay_ = (balance_ == 0 && free_spins_ == 0) ? SlotOverlay::kBankrupt : SlotOverlay::kNone;
+    pending_free_award_ = 0;
     last_win_ = 0;
     last_bet_ = 0;
     line_wins_.clear();
@@ -286,6 +287,9 @@ void SlotEngine::RefreshIdleStatusMessage() {
     char buf[96];
     if (balance_ <= 0 && free_spins_ == 0) {
         std::snprintf(buf, sizeof(buf), "资金已归零，短按 BOOT 新开一局 (1000)");
+    } else if (machine_type_ == SlotMachineType::kClassic777 && balance_ <= 0 && free_spins_ > 0) {
+        std::snprintf(buf, sizeof(buf), "余额为0，双击KEY切5线用免费旋转(%u)",
+                      static_cast<unsigned>(free_spins_));
     } else if (machine_type_ == SlotMachineType::kVegas5Line && free_spins_ > 0) {
         std::snprintf(buf, sizeof(buf), "免费旋转剩余 %u 次 (中奖 x2)",
                       static_cast<unsigned>(free_spins_));
@@ -540,12 +544,7 @@ void SlotEngine::PrepareSpinTargets() {
             target_grid_, last_bet_, last_spin_was_free_, &awarded_free, &line_wins_);
     }
 
-    if (awarded_free > 0) {
-        free_spins_ = static_cast<uint16_t>(free_spins_ + awarded_free);
-        if (free_spin_bet_ == 0) {
-            free_spin_bet_ = last_bet_;
-        }
-    }
+    pending_free_award_ = static_cast<uint16_t>(std::max(0, awarded_free));
     big_win_ = (last_bet_ > 0 && last_win_ >= last_bet_ * 10);
 
     // 逐列停轮时刻：850ms + reel * 260ms，最后一轴听牌额外延迟 +420ms
@@ -578,10 +577,15 @@ bool SlotEngine::StartSpin() {
         last_spin_was_free_ = true;
         last_bet_ = free_spin_bet_ > 0 ? free_spin_bet_ : kVegasTotalBets[bet_index_5line_];
         free_spins_--;
-        if (free_spins_ == 0) {
-            // 本把用完最后一次免费旋转，仍按 free_spin_bet_ 结算后清零
-        }
     } else {
+        if (machine_type_ == SlotMachineType::kClassic777 && balance_ <= 0 && free_spins_ > 0) {
+            auto_spin_ = false;
+            status_message_ = "余额为0，双击KEY切5线用免费旋转";
+            EmitSfx(SlotSfxEvent::kUiClick);
+            MarkRenderDirty();
+            MarkSaveDirty();
+            return false;
+        }
         const int bet = effective_bet();
         if (bet <= 0) {
             overlay_ = SlotOverlay::kBankrupt;
@@ -632,6 +636,15 @@ void SlotEngine::FinishAllReelsAndEnterWinShow() {
         PopulateVisualReel(r, target_stops_[r]);
     }
 
+    // 停轮后再结算免费旋转奖励，避免开转瞬间 HUD 提前剧透
+    if (pending_free_award_ > 0) {
+        free_spins_ = static_cast<uint16_t>(free_spins_ + pending_free_award_);
+        if (free_spin_bet_ == 0) {
+            free_spin_bet_ = last_bet_;
+        }
+        pending_free_award_ = 0;
+    }
+
     if (last_win_ > 0) {
         balance_ += last_win_;
         if (balance_ > peak_balance_) {
@@ -661,7 +674,7 @@ void SlotEngine::FinishAllReelsAndEnterWinShow() {
     state_elapsed_ms_ = 0;
     auto_wait_ms_ = 0;
     FormatWinStatusMessage();
-    EnterBankruptIfNeeded();
+    // 归零时不立即遮挡落点画面，由 kWinShow 展示 750ms 后在 Tick() 中弹出破产弹窗
     MarkRenderDirty();
     MarkSaveDirty();
 }
@@ -724,7 +737,8 @@ void SlotEngine::Tick(uint32_t dt_ms) {
         }
 
         const int n_reels = reel_count();
-        const int cell_h = (machine_type_ == SlotMachineType::kClassic777) ? 58 : 54;
+        // 与 slot_renderer.cc 中两种机台单格高度保持一致 (58 px)
+        constexpr int cell_h = 58;
         bool all_settled = true;
 
         for (int r = 0; r < n_reels; ++r) {
@@ -786,8 +800,11 @@ void SlotEngine::Tick(uint32_t dt_ms) {
             const int32_t step = std::max<int32_t>(1, diff / 4);
             display_balance_ = std::min<int32_t>(balance_, display_balance_ + step);
             MarkRenderDirty();
+        } else if (big_win_) {
+            // 大奖金币雨下落维持 20 FPS 流畅刷新
+            MarkRenderDirty();
         } else if (last_win_ > 0 && (state_elapsed_ms_ % 200u) < dt_ms) {
-            // 中奖闪烁与金币雨刷新
+            // 普通中奖闪烁刷新
             MarkRenderDirty();
         }
 
@@ -835,10 +852,12 @@ bool SlotEngine::IsAnimating() const {
 void SlotEngine::NewGame() {
     balance_ = kInitialBalance;
     display_balance_ = kInitialBalance;
+    total_spins_ = 0;
     if (peak_balance_ < kInitialBalance) {
         peak_balance_ = kInitialBalance;
     }
     free_spins_ = 0;
+    pending_free_award_ = 0;
     free_spin_bet_ = 0;
     last_win_ = 0;
     last_bet_ = 0;
@@ -852,6 +871,14 @@ void SlotEngine::NewGame() {
     EmitSfx(SlotSfxEvent::kUiClick);
     MarkRenderDirty();
     MarkSaveDirty();
+}
+
+void SlotEngine::OnLeavePage() {
+    if (auto_spin_) {
+        auto_spin_ = false;
+        auto_wait_ms_ = 0;
+        MarkSaveDirty();
+    }
 }
 
 void SlotEngine::SwitchMachine() {

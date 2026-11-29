@@ -202,10 +202,10 @@ void SlotManager::setActive(bool active) {
         if (active) {
             force_render_ = true;
         } else {
-            // 离开老虎机页面时若正在自动拉杆，主动暂停，避免后台偷偷耗尽余额
-            if (engine_.auto_spin()) {
-                engine_.ToggleAutoSpin();
-            }
+            // 离开老虎机页面时静默暂停自动拉杆并丢弃待处理输入与残留点击音效
+            input_queue_.clear();
+            engine_.OnLeavePage();
+            engine_.DrainSfxEvents();
         }
     }
     if (task_handle_) {
@@ -248,19 +248,48 @@ void SlotManager::PlaySynthesizedSfx(const std::vector<SlotSfxEvent>& events) {
                                 ? codec->output_sample_rate()
                                 : kDefaultSampleRate;
 
-    // 同一帧若存在多个音效，优先播放权重最高的结束/中奖音
+    // 同一帧若存在多个音效，按权重择优播放高优先级音效，防止 kStop/kTick 覆盖中奖音
+    auto priority_of = [](SlotSfxEvent ev) -> int {
+        switch (ev) {
+            case SlotSfxEvent::kWinBig:
+            case SlotSfxEvent::kFreeTrigger:
+            case SlotSfxEvent::kBankrupt:
+                return 4;
+            case SlotSfxEvent::kWinSmall:
+                return 3;
+            case SlotSfxEvent::kTension:
+                return 2;
+            case SlotSfxEvent::kLever:
+            case SlotSfxEvent::kStop:
+            case SlotSfxEvent::kUiClick:
+                return 1;
+            case SlotSfxEvent::kTick:
+            default:
+                return 0;
+        }
+    };
+
     SlotSfxEvent chosen = events.back();
+    int best_prio = priority_of(chosen);
     for (SlotSfxEvent ev : events) {
-        if (ev == SlotSfxEvent::kWinBig || ev == SlotSfxEvent::kFreeTrigger ||
-            ev == SlotSfxEvent::kBankrupt) {
+        const int prio = priority_of(ev);
+        if (prio > best_prio) {
+            best_prio = prio;
             chosen = ev;
-            break;
         }
     }
 
-    std::vector<int16_t> pcm = BuildSfxPcm(chosen, sample_rate);
+    const bool high_priority = (best_prio >= 2);
+    std::vector<int16_t> pcm;
+    // 功放休眠重新上电有约 50~60ms 爬坡时间，先补一段静音预热避免吞掉短音效首音
+    if (codec && !codec->output_enabled()) {
+        AppendSilence(pcm, sample_rate, 60);
+    }
+    std::vector<int16_t> tone = BuildSfxPcm(chosen, sample_rate);
+    pcm.insert(pcm.end(), tone.begin(), tone.end());
+
     if (!pcm.empty()) {
-        app.GetAudioService().TryPushPcmToPlaybackQueue(std::move(pcm));
+        app.GetAudioService().TryPushPcmToPlaybackQueue(std::move(pcm), high_priority);
     }
 }
 

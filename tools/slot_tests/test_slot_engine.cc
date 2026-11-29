@@ -132,7 +132,7 @@ void TestBalanceZeroBankruptAndControls() {
     engine.OnKeyDoubleClick();
     assert(engine.machine_type() == SlotMachineType::kClassic777);
 
-    // 将余额降到 5（小于最低档 10），验证自动缩容押注 5 并可直接打到 0 触发破产
+    // 将余额降到 5（小于最低档 10），验证自动缩容押注 5 并可打到 0：先停轮展示 750ms 再弹破产
     SlotSaveState s = engine.ExportState();
     s.balance = 5;
     s.peak_balance = 1500;
@@ -140,31 +140,58 @@ void TestBalanceZeroBankruptAndControls() {
     assert(engine.effective_bet() == 5);
     assert(engine.StartSpin());
     engine.OnBootClick();  // 旋转中短按急停
-    // 条带索引 0 为 R0=ST, R1=BA, R2=ST -> 不中奖，余额归 0 -> 进入 kBankrupt
     assert(engine.balance() == 0);
+    assert(engine.state() == SlotState::kWinShow);
+    assert(engine.overlay() == SlotOverlay::kNone);
+    for (int i = 0; i < 4; ++i) {
+        engine.Tick(200);
+    }
     assert(engine.overlay() == SlotOverlay::kBankrupt);
     assert(!engine.auto_spin());
 
-    // 破产状态下短按 BOOT 开新局（回到 1000）
+    // 破产状态下短按 BOOT 开新局（回到 1000，总局数清零，保留历史最高）
     engine.OnBootClick();
     assert(engine.balance() == 1000);
+    assert(engine.total_spins() == 0);
     assert(engine.overlay() == SlotOverlay::kNone);
     assert(engine.peak_balance() == 1500);
 
-    // 验证 BOOT 双击开启/关闭自动拉杆，短按停止自动
-    engine.OnBootDoubleClick();
-    assert(engine.auto_spin());
-    assert(engine.state() == SlotState::kLeverPull);
-    engine.QuickStop();
-    engine.OnBootClick();  // kWinShow 下停掉未开启前或关闭 auto
-    // 开启自动后再关掉
-    engine.Tick(2500);
-    engine.QuickStop();
-    engine.OnBootDoubleClick();
-    if (!engine.auto_spin()) engine.OnBootDoubleClick();
-    assert(engine.auto_spin());
+    // 验证 FREE Scatter 旋转中不提前剧透，停轮后再计入 free_spins，且有免费局时切 777 不误判破产
+    {
+        static constexpr uint32_t kFreeStops[5] = {4u, 11u, 8u, 0u, 0u};
+        int seq_idx = 0;
+        SlotEngine free_eng([&seq_idx]() -> uint32_t {
+            return kFreeStops[(seq_idx++) % 5];
+        });
+        SlotSaveState fs = free_eng.ExportState();
+        fs.balance = 25;
+        fs.machine_type = static_cast<uint8_t>(SlotMachineType::kVegas5Line);
+        free_eng.LoadState(fs);
+        assert(free_eng.StartSpin());
+        assert(free_eng.state() == SlotState::kSpinning);
+        assert(free_eng.free_spins() == 0);  // 开转期间不能提前剧透
+        free_eng.QuickStop();
+        assert(free_eng.free_spins() == 5);  // 停轮后正式发放 5 次免费旋转
 
-    // 测试 KEY 长按打开菜单 -> 切出回首页返回动作 kExitHome
+        // 模拟现金耗尽但仍持有免费旋转时切回 777
+        SlotSaveState zero_cash = free_eng.ExportState();
+        zero_cash.balance = 0;
+        zero_cash.machine_type = static_cast<uint8_t>(SlotMachineType::kClassic777);
+        free_eng.LoadState(zero_cash);
+        assert(free_eng.overlay() == SlotOverlay::kNone);
+        free_eng.OnBootClick();
+        assert(free_eng.overlay() == SlotOverlay::kNone);  // 不应误入破产弹窗
+    }
+
+    // 验证 OnLeavePage 静默关闭自动拉杆且不残留点击音效
+    engine.OnBootDoubleClick();
+    assert(engine.auto_spin());
+    engine.DrainSfxEvents();
+    engine.OnLeavePage();
+    assert(!engine.auto_spin());
+    assert(engine.DrainSfxEvents().empty());
+
+    // 验证 KEY 长按打开菜单 -> 切出回首页返回动作 kExitHome
     engine.OnKeyLongPress();
     assert(engine.overlay() == SlotOverlay::kMenu);
     assert(!engine.auto_spin());
@@ -176,7 +203,7 @@ void TestBalanceZeroBankruptAndControls() {
     engine.OnKeyClick();
     assert(engine.OnBootClick() == SlotMenuAction::kExitCast);
 
-    std::printf("[PASS] 资金归零、破产重开、按键状态机与菜单动作测试\n");
+    std::printf("[PASS] 资金归零、破产重开、免费旋转防剧透与按键状态机测试\n");
 }
 
 void TestMonteCarloRtp() {

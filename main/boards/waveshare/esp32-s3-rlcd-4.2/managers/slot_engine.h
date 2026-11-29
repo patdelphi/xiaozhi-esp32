@@ -150,6 +150,7 @@ public:
     void CycleBet();
     void ToggleAutoSpin();
     void ToggleSfx();
+    void OnLeavePage();
 
     // 无动画即时判定一次旋转（主要用于 10 万次 RTP 蒙特卡洛测试）
     int SimulateSingleSpin(bool allow_free_spin_chain = true);
@@ -217,6 +218,7 @@ private:
     int32_t peak_balance_ = kInitialBalance;
     uint32_t total_spins_ = 0;
     uint16_t free_spins_ = 0;
+    uint16_t pending_free_award_ = 0;
     int32_t free_spin_bet_ = 0;
 
     uint8_t bet_index_777_ = 1;
