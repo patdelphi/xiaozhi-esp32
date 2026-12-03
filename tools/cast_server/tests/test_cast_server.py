@@ -775,11 +775,172 @@ class TestCastWebConsoleAndPushIntegration(unittest.TestCase):
             with patch.object(sys, "argv", ["cast_server.py", "--env", str(env_file), "--no-tray"]), \
                  patch.object(sys, "stdout", None), \
                  patch.object(sys, "stderr", None), \
+                 patch.object(cast_server, "_acquire_single_instance_mutex", return_value=1), \
                  patch.object(cast_server, "create_http_server", side_effect=OSError(10048, "Address already in use")):
                 rc = cast_server.main()
             self.assertEqual(rc, 1)
             log_text = (root / "cast_server.log").read_text(encoding="utf-8")
             self.assertIn("无法启动服务监听", log_text)
+
+    def test_main_returns_0_when_single_instance_mutex_held(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_file = root / ".env"
+            env_file.write_text("LISTEN_HOST=127.0.0.1\nLISTEN_PORT=18787\n", encoding="utf-8")
+            with patch.object(sys, "argv", ["cast_server.py", "--env", str(env_file), "--no-tray"]), \
+                 patch.object(sys, "stdout", None), \
+                 patch.object(sys, "stderr", None), \
+                 patch.object(cast_server, "_acquire_single_instance_mutex", return_value=None):
+                rc = cast_server.main()
+            self.assertEqual(rc, 0)
+            log_text = (root / "cast_server.log").read_text(encoding="utf-8")
+            self.assertIn("跳过重复启动", log_text)
+
+    def test_exclusive_port_bind_blocks_duplicate_http_server(self):
+        # 同一端口不应允许第二个 CastHTTPServer 重复绑定监听
+        with self.assertRaises(OSError):
+            dup = cast_server.create_http_server(self.engine, "127.0.0.1", self.httpd.server_port)
+            dup.server_close()
+
+    def test_single_instance_mutex_blocks_duplicate_and_releases(self):
+        mutex_name = f"Local\\CastServerTestMutex_{os.getpid()}_{int(time.time() * 1000)}"
+        h1 = cast_server._acquire_single_instance_mutex(mutex_name)
+        self.assertIsNotNone(h1)
+        try:
+            h2 = cast_server._acquire_single_instance_mutex(mutex_name)
+            if sys.platform == "win32":
+                self.assertIsNone(h2)
+        finally:
+            cast_server._release_single_instance_mutex(h1)
+        h3 = cast_server._acquire_single_instance_mutex(mutex_name)
+        self.assertIsNotNone(h3)
+        cast_server._release_single_instance_mutex(h3)
+
+        # 模拟高权限实例已持有互斥体时 CreateMutexW 返回 NULL 且 LastError=5 (ACCESS_DENIED)
+        if sys.platform == "win32":
+            with patch.object(cast_server.ctypes, "WinDLL") as windll_mock, \
+                 patch.object(cast_server.ctypes, "get_last_error", return_value=5):
+                windll_mock.return_value.CreateMutexW.return_value = 0
+                self.assertIsNone(cast_server._acquire_single_instance_mutex(mutex_name))
+
+    def test_dual_device_config_validation_rules(self):
+        # 未开启设备 2 时允许为空，开启后必须填写合法且不同于设备 1 的地址
+        ok_off = cast_server.validate_config({**cast_server.DEFAULT_CONFIG, "DEVICE2_ENABLED": False, "DEVICE2_IP": ""})
+        self.assertFalse(ok_off["DEVICE2_ENABLED"])
+
+        ok_on = cast_server.validate_config({
+            **cast_server.DEFAULT_CONFIG,
+            "DEVICE_IP": "192.168.31.120",
+            "DEVICE2_ENABLED": True,
+            "DEVICE2_IP": "192.168.31.182",
+        })
+        self.assertTrue(ok_on["DEVICE2_ENABLED"])
+        self.assertEqual(ok_on["DEVICE2_IP"], "192.168.31.182")
+
+        with self.assertRaises(cast_server.ConfigValidationError) as ctx_empty:
+            cast_server.validate_config({**cast_server.DEFAULT_CONFIG, "DEVICE2_ENABLED": True, "DEVICE2_IP": ""})
+        self.assertIn("DEVICE2_IP", ctx_empty.exception.errors)
+
+        with self.assertRaises(cast_server.ConfigValidationError) as ctx_dup:
+            cast_server.validate_config({
+                **cast_server.DEFAULT_CONFIG,
+                "DEVICE_IP": "192.168.31.120",
+                "DEVICE2_ENABLED": True,
+                "DEVICE2_IP": "192.168.31.120",
+            })
+        self.assertIn("DEVICE2_IP", ctx_dup.exception.errors)
+
+    def test_dual_device_parallel_push_status_disconnect_and_resilience(self):
+        state2 = MockDeviceState()
+        device2 = MockDeviceHTTPServer(("127.0.0.2", self.mock_device.server_port), state2)
+        t2 = threading.Thread(target=device2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            # 1. 开启设备 2，共用同一套端口与图像设置，同时推流两个目标设备
+            code, _, _ = http_request(
+                f"{self.base_url}/api/config",
+                method="POST",
+                body=json.dumps({"DEVICE2_ENABLED": True, "DEVICE2_IP": "127.0.0.2"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(code, 200)
+
+            png = make_png_bytes(Image.new("RGB", (400, 300), (240, 240, 240)))
+            pcode, _, _ = http_request(
+                f"{self.base_url}/push?push_now=1",
+                method="POST",
+                body=png,
+                headers={"Content-Type": "image/png"},
+            )
+            self.assertEqual(pcode, 200)
+
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                with self.mock_state.lock:
+                    c1 = len(self.mock_state.frames)
+                with state2.lock:
+                    c2 = len(state2.frames)
+                if c1 >= 1 and c2 >= 1:
+                    break
+                time.sleep(0.05)
+
+            with self.mock_state.lock:
+                f1 = list(self.mock_state.frames)
+            with state2.lock:
+                f2 = list(state2.frames)
+            self.assertGreaterEqual(len(f1), 1)
+            self.assertGreaterEqual(len(f2), 1)
+            self.assertEqual(f1[-1], f2[-1])
+            self.assertEqual(len(f2[-1]), 15000)
+
+            # 2. 状态查询应同时包含主设备与 secondary 设备 2 状态
+            scode, _, sbody = http_request(f"{self.base_url}/api/device-status")
+            self.assertEqual(scode, 200)
+            sdata = json.loads(sbody.decode("utf-8"))
+            self.assertTrue(sdata["ok"])
+            self.assertTrue(sdata["secondary"]["ok"])
+            self.assertEqual(sdata["secondary"]["ip"], "127.0.0.2")
+
+            # 3. 断开指令应同时通知两台设备
+            dcode, _, _ = http_request(
+                f"{self.base_url}/api/control",
+                method="POST",
+                body=json.dumps({"action": "disconnect"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(dcode, 200)
+            with self.mock_state.lock:
+                self.assertEqual(self.mock_state.disconnects, 1)
+            with state2.lock:
+                self.assertEqual(state2.disconnects, 1)
+
+            # 4. 设备 2 返回错误时不应影响设备 1 正常接收下一帧
+            http_request(
+                f"{self.base_url}/api/control",
+                method="POST",
+                body=json.dumps({"action": "resume"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with state2.lock:
+                state2.fail_frame_status = 503
+            prev1 = len(self.mock_state.frames)
+            png2 = make_png_bytes(Image.new("RGB", (400, 300), (20, 20, 20)))
+            http_request(
+                f"{self.base_url}/push?push_now=1",
+                method="POST",
+                body=png2,
+                headers={"Content-Type": "image/png"},
+            )
+            deadline2 = time.time() + 2.5
+            while time.time() < deadline2:
+                with self.mock_state.lock:
+                    if len(self.mock_state.frames) > prev1:
+                        break
+                time.sleep(0.05)
+            self.assertGreater(len(self.mock_state.frames), prev1)
+        finally:
+            device2.shutdown()
+            device2.server_close()
 
 
 if __name__ == "__main__":

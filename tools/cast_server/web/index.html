@@ -65,6 +65,7 @@
             <div><dt>FPS / 电量</dt><dd id="dev-fps-bat">--</dd></div>
             <div><dt>Wi-Fi RSSI</dt><dd id="dev-rssi">--</dd></div>
           </dl>
+          <p id="dev2-status-bar" class="dev2-status-bar" hidden></p>
           <p id="last-error-text" class="error-banner" hidden></p>
         </section>
       </div>
@@ -83,7 +84,7 @@
               <div class="three-col-ip">
                 <div class="field">
                   <div class="field-head">
-                    <label for="DEVICE_IP">设备 IPv4 <span aria-hidden="true">*</span></label>
+                    <label for="DEVICE_IP">设备 1 IPv4 <span aria-hidden="true">*</span></label>
                     <span id="DEVICE_IP-hint" class="hint">局域网 IP</span>
                   </div>
                   <input
@@ -141,6 +142,35 @@
                   >
                   <div id="HTTP_TIMEOUT_SEC-error" class="error-msg">
                     <span role="img" aria-label="错误">✕</span> 需为 0.2–60.0 数字。
+                  </div>
+                </div>
+              </div>
+
+              <div class="device2-row">
+                <div class="check-item check-device2">
+                  <input type="checkbox" id="DEVICE2_ENABLED" name="DEVICE2_ENABLED" aria-controls="DEVICE2_IP">
+                  <label for="DEVICE2_ENABLED">同时推送设备 2</label>
+                </div>
+
+                <div class="field">
+                  <div class="field-head">
+                    <label for="DEVICE2_IP">设备 2 IPv4 / 主机名</label>
+                    <span id="DEVICE2_IP-hint" class="hint">共用端口/Token/图像设置</span>
+                  </div>
+                  <input
+                    type="text"
+                    id="DEVICE2_IP"
+                    name="DEVICE2_IP"
+                    pattern="[A-Za-z0-9.\-:]+"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    enterkeyhint="next"
+                    aria-describedby="DEVICE2_IP-hint"
+                    data-error="DEVICE2_IP-error"
+                  >
+                  <div id="DEVICE2_IP-error" class="error-msg">
+                    <span role="img" aria-label="错误">✕</span> 启用时请填写不同于设备 1 的合法 IPv4 或主机名。
                   </div>
                 </div>
               </div>

@@ -17,6 +17,10 @@
   const curlBox = document.getElementById('curl-example');
   const toggleTokenBtn = document.getElementById('toggle-token-btn');
   const tokenInput = document.getElementById('CAST_TOKEN');
+  const deviceIpInput = document.getElementById('DEVICE_IP');
+  const device2EnabledInput = document.getElementById('DEVICE2_ENABLED');
+  const device2IpInput = document.getElementById('DEVICE2_IP');
+  const dev2StatusBar = document.getElementById('dev2-status-bar');
 
   let currentPaused = false;
   let healthPollTimer = null;
@@ -62,8 +66,22 @@
     }, 500);
   };
 
-  /* 自定义范围校验确保文本数字框输入精确落在后端规则内 */
+  /* 自定义范围校验确保文本数字框与条件必填字段精确落在后端规则内 */
   const customRangeValidators = {
+    DEVICE2_IP: (v) => {
+      const enabled = Boolean(device2EnabledInput?.checked);
+      const val = String(v || '').trim();
+      if (!enabled) {
+        return !val || /^[A-Za-z0-9.\-:]+$/.test(val) ? '' : '请输入合法 IPv4 或主机名';
+      }
+      if (!val || !/^[A-Za-z0-9.\-:]+$/.test(val)) {
+        return '开启设备 2 时必须填写合法 IPv4 或主机名';
+      }
+      if (val === String(deviceIpInput?.value || '').trim()) {
+        return '设备 2 IP 不能与设备 1 IP 相同';
+      }
+      return '';
+    },
     DEVICE_PORT: (v) => {
       const n = Number(v);
       return Number.isInteger(n) && n >= 1 && n <= 65535 ? '' : '端口需为 1–65535 整数';
@@ -153,6 +171,12 @@
     form.addEventListener('input', (e) => {
       const el = e.target;
       applyCustomConstraint(el);
+      if (el === deviceIpInput && device2IpInput) {
+        applyCustomConstraint(device2IpInput);
+        if (flagged.has(device2IpInput) || device2IpInput.getAttribute('aria-invalid') === 'true') {
+          syncFieldAria(device2IpInput, false);
+        }
+      }
       if (!supportsUserInvalid && el.checkValidity) {
         const st = dirtyMap.get(el) || { interacted: false, blurred: false };
         st.interacted = true;
@@ -164,6 +188,26 @@
       }
       if (el.hasAttribute('aria-invalid')) syncFieldAria(el, false);
     });
+
+    if (device2EnabledInput && device2IpInput) {
+      device2EnabledInput.addEventListener('change', () => {
+        device2IpInput.required = device2EnabledInput.checked;
+        applyCustomConstraint(device2IpInput);
+        if (!supportsUserInvalid) {
+          const st = dirtyMap.get(device2IpInput) || { interacted: false, blurred: false };
+          st.interacted = true;
+          st.blurred = true;
+          dirtyMap.set(device2IpInput, st);
+          if (device2EnabledInput.checked) {
+            device2IpInput.classList.toggle('user-invalid-fallback', !device2IpInput.validity.valid);
+            device2IpInput.classList.toggle('user-valid-fallback', device2IpInput.validity.valid);
+          } else {
+            device2IpInput.classList.remove('user-invalid-fallback', 'user-valid-fallback');
+          }
+        }
+        syncFieldAria(device2IpInput, true);
+      });
+    }
 
     form.addEventListener('invalid', (e) => {
       const el = e.target;
@@ -188,7 +232,11 @@
   };
 
   const fillConfigForm = (cfg) => {
-    document.getElementById('DEVICE_IP').value = cfg.DEVICE_IP ?? '';
+    deviceIpInput.value = cfg.DEVICE_IP ?? '';
+    device2EnabledInput.checked = Boolean(cfg.DEVICE2_ENABLED);
+    device2IpInput.value = cfg.DEVICE2_IP ?? '';
+    device2IpInput.required = device2EnabledInput.checked;
+    applyCustomConstraint(device2IpInput);
     document.getElementById('DEVICE_PORT').value = cfg.DEVICE_PORT ?? 8080;
     document.getElementById('HTTP_TIMEOUT_SEC').value = cfg.HTTP_TIMEOUT_SEC ?? 3.0;
     document.getElementById('CAST_TOKEN').value = cfg.CAST_TOKEN ?? '';
@@ -219,6 +267,8 @@
     const fd = new FormData(form);
     return {
       DEVICE_IP: String(fd.get('DEVICE_IP') || '').trim(),
+      DEVICE2_ENABLED: Boolean(device2EnabledInput?.checked),
+      DEVICE2_IP: String(fd.get('DEVICE2_IP') || '').trim(),
       DEVICE_PORT: Number(fd.get('DEVICE_PORT')),
       HTTP_TIMEOUT_SEC: Number(fd.get('HTTP_TIMEOUT_SEC')),
       CAST_TOKEN: String(fd.get('CAST_TOKEN') || ''),
@@ -321,11 +371,27 @@
         document.getElementById('dev-fps-bat').textContent = '--';
         document.getElementById('dev-rssi').textContent = '--';
       }
+      if (data.secondary && dev2StatusBar) {
+        const sec = data.secondary;
+        if (sec.ok && sec.device) {
+          const d2 = sec.device;
+          const streamText = d2.streaming ? '投屏中' : '等待连接';
+          dev2StatusBar.textContent = `设备 2 (${sec.ip})：${d2.mode || '--'} · ${streamText} · ${d2.fps ?? 0} FPS / ${d2.battery ?? '--'}% · ${d2.rssi ?? '--'} dBm`;
+          dev2StatusBar.classList.remove('offline');
+        } else {
+          dev2StatusBar.textContent = `设备 2 (${sec.ip || '--'})：离线 · ${sec.error || '未连接'}`;
+          dev2StatusBar.classList.add('offline');
+        }
+        dev2StatusBar.hidden = false;
+      } else if (dev2StatusBar) {
+        dev2StatusBar.hidden = true;
+      }
     } catch (err) {
       document.getElementById('dev-mode').textContent = '离线';
       document.getElementById('dev-streaming').textContent = err.message || '未连接';
       document.getElementById('dev-fps-bat').textContent = '--';
       document.getElementById('dev-rssi').textContent = '--';
+      if (dev2StatusBar) dev2StatusBar.hidden = true;
     } finally {
       deviceInFlight = false;
     }

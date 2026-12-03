@@ -338,6 +338,25 @@ body {
   text-overflow: ellipsis;
 }
 
+.dev2-status-bar {
+  margin: 0.35rem 0 0;
+  padding: 0.26rem 0.5rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  font-size: 0.74rem;
+  white-space: nowrap;
+  overflow: clip;
+  text-overflow: ellipsis;
+}
+
+.dev2-status-bar.offline {
+  background: var(--error-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
 .code-box {
   margin: 0;
   padding: 0.38rem 0.5rem;
@@ -369,6 +388,17 @@ legend {
   gap: 0.42rem;
 }
 
+.device2-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.48rem;
+  align-items: start;
+}
+
+.check-device2 {
+  padding-block-start: 1.32rem;
+}
+
 .three-col {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -390,10 +420,15 @@ legend {
 
 @media (max-width: 520px) {
   .three-col-ip,
+  .device2-row,
   .three-col,
   .two-col,
   .threshold-invert-row {
     grid-template-columns: 1fr;
+  }
+
+  .check-device2 {
+    padding-block-start: 0;
   }
 }
 

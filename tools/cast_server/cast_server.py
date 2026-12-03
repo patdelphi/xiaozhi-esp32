@@ -12,6 +12,7 @@
 """
 
 import argparse
+import ctypes
 import hashlib
 import http.client
 import io
@@ -19,12 +20,14 @@ import json
 import os
 import re
 import signal
+import socket
 import sys
 import tempfile
 import threading
 import time
 import webbrowser
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from email.parser import BytesParser
 from email.policy import default as email_policy_default
 from http import HTTPStatus
@@ -55,6 +58,8 @@ ROTATE_VALUES = (0, 90, 180, 270)
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "DEVICE_IP": "192.168.1.100",
+    "DEVICE2_ENABLED": False,
+    "DEVICE2_IP": "",
     "DEVICE_PORT": 8080,
     "CAST_TOKEN": "",
     "HTTP_TIMEOUT_SEC": 3.0,
@@ -77,14 +82,16 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 CONFIG_ORDER = list(DEFAULT_CONFIG.keys())
 
 CONFIG_SECTIONS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ("设备连接配置", ("DEVICE_IP", "DEVICE_PORT", "CAST_TOKEN", "HTTP_TIMEOUT_SEC")),
+    ("设备连接配置", ("DEVICE_IP", "DEVICE2_ENABLED", "DEVICE2_IP", "DEVICE_PORT", "CAST_TOKEN", "HTTP_TIMEOUT_SEC")),
     ("后台与网页控台监听配置", ("LISTEN_HOST", "LISTEN_PORT")),
     ("推送调度策略", ("PUSH_INTERVAL_MS", "SKIP_UNCHANGED", "HEARTBEAT_INTERVAL_SEC", "CAST_TIMEOUT_SEC", "AUTO_SWITCH")),
     ("屏幕与灰度转换配置", ("SCREEN_WIDTH", "SCREEN_HEIGHT", "DITHER_MODE", "THRESHOLD", "FIT_MODE", "ROTATE", "INVERT")),
 )
 
 CONFIG_COMMENTS: Dict[str, str] = {
-    "DEVICE_IP": "设备端（ESP32-S3-RLCD-4.2 第四屏）显示的 IPv4 地址",
+    "DEVICE_IP": "设备 1（ESP32-S3-RLCD-4.2 第四屏）显示的 IPv4 地址",
+    "DEVICE2_ENABLED": "是否同时启用设备 2 推送（true 开启 / false 关闭，其余参数与设备 1 共用）",
+    "DEVICE2_IP": "设备 2 的 IPv4 地址或主机名（仅 DEVICE2_ENABLED=true 时生效）",
     "DEVICE_PORT": "设备端内置投屏接收服务 HTTP 端口（固定 8080）",
     "CAST_TOKEN": "可选鉴权令牌（需与固件 secret_config.h 中一致，留空表示不启用）",
     "HTTP_TIMEOUT_SEC": "向设备推送单帧或查询状态的 HTTP 超时时间（秒）",
@@ -212,6 +219,27 @@ def validate_config(raw: Dict[str, Any]) -> Dict[str, Any]:
         out["DEVICE_IP"] = device_ip
     except ConfigValidationError as exc:
         errors.update(exc.errors or {"DEVICE_IP": str(exc)})
+
+    try:
+        out["DEVICE2_ENABLED"] = _parse_bool(merged.get("DEVICE2_ENABLED", False), "DEVICE2_ENABLED")
+    except ConfigValidationError as exc:
+        errors.update(exc.errors or {"DEVICE2_ENABLED": str(exc)})
+
+    try:
+        device2_ip = _check_safe_line(merged.get("DEVICE2_IP", ""), "DEVICE2_IP")
+        if device2_ip and not re.fullmatch(r"[A-Za-z0-9.\-:]+", device2_ip):
+            raise ConfigValidationError(
+                "DEVICE2_IP 格式无效", {"DEVICE2_IP": "请输入合法 IPv4 或主机名，勿包含协议前缀"}
+            )
+        out["DEVICE2_IP"] = device2_ip
+    except ConfigValidationError as exc:
+        errors.update(exc.errors or {"DEVICE2_IP": str(exc)})
+
+    if out.get("DEVICE2_ENABLED") and "DEVICE2_IP" not in errors:
+        if not out["DEVICE2_IP"]:
+            errors["DEVICE2_IP"] = "开启设备 2 时必须填写合法 IPv4 或主机名"
+        elif "DEVICE_IP" in out and out["DEVICE2_IP"] == out["DEVICE_IP"]:
+            errors["DEVICE2_IP"] = "设备 2 IP 不能与设备 1 IP 相同"
 
     try:
         listen_host = _check_safe_line(merged["LISTEN_HOST"], "LISTEN_HOST")
@@ -545,13 +573,27 @@ def generate_test_pattern_bytes(width: int = 400, height: int = 300, label: str 
     return out.getvalue()
 
 
+@dataclass
+class _TargetState:
+    """单个目标设备的长连接与推送去重状态。"""
+
+    slot: str
+    io_lock: threading.Lock = field(default_factory=threading.Lock)
+    conn: Optional[http.client.HTTPConnection] = None
+    conn_target: Optional[Tuple[str, int, float]] = None
+    last_pushed_hash: Optional[str] = None
+    last_device_touch_mono: float = 0.0
+    last_push_ms: Optional[float] = None
+    last_error: str = ""
+    last_device_response: str = ""
+
+
 class CastService:
-    """投屏后台核心引擎：维护最新图像缓存、配置持久化与 HTTP Keep-Alive 推送循环。"""
+    """投屏后台核心引擎：维护最新图像缓存、配置持久化与多目标 HTTP Keep-Alive 推送循环。"""
 
     def __init__(self, env_path: Path):
         self.env_path = env_path
         self._lock = threading.Lock()
-        self._push_io_lock = threading.Lock()
         self._config_write_lock = threading.Lock()
         self._wakeup = threading.Condition(self._lock)
 
@@ -566,12 +608,11 @@ class CastService:
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
 
-        self._conn: Optional[http.client.HTTPConnection] = None
-        self._conn_target: Optional[Tuple[str, int, float]] = None
-
-        self._last_pushed_hash: Optional[str] = None
+        self._targets: Dict[str, _TargetState] = {
+            "primary": _TargetState("primary"),
+            "secondary": _TargetState("secondary"),
+        }
         self._last_pushed_seq: int = -1
-        self._last_device_touch_mono: float = 0.0
 
         self._stats: Dict[str, Any] = {
             "pushed_frames": 0,
@@ -606,29 +647,48 @@ class CastService:
             self._worker_thread = None
         if worker:
             worker.join(timeout=3.0)
-        with self._push_io_lock:
-            self._close_conn()
+        for state in self._targets.values():
+            with state.io_lock:
+                self._close_target_conn(state)
 
-    def _close_conn(self) -> None:
-        if self._conn is not None:
+    @staticmethod
+    def _close_target_conn(state: _TargetState) -> None:
+        if state.conn is not None:
             try:
-                self._conn.close()
+                state.conn.close()
             except Exception:
                 pass
-            self._conn = None
-            self._conn_target = None
+            state.conn = None
+            state.conn_target = None
 
-    def _request_device(
+    @staticmethod
+    def _active_target_specs(cfg: Dict[str, Any]) -> list[Tuple[str, str]]:
+        specs: list[Tuple[str, str]] = [("primary", str(cfg["DEVICE_IP"]))]
+        sec_ip = str(cfg.get("DEVICE2_IP") or "").strip()
+        if cfg.get("DEVICE2_ENABLED") and sec_ip and sec_ip != specs[0][1]:
+            specs.append(("secondary", sec_ip))
+        return specs
+
+    @staticmethod
+    def _run_for_targets(specs: list[Tuple[str, str]], fn: Any) -> list[Any]:
+        if len(specs) <= 1:
+            return [fn(specs[0][0], specs[0][1])]
+        with ThreadPoolExecutor(max_workers=len(specs)) as pool:
+            return list(pool.map(lambda spec: fn(spec[0], spec[1]), specs))
+
+    def _request_target(
         self,
+        slot: str,
+        ip: str,
+        cfg: Dict[str, Any],
         method: str,
         path: str,
         body: Optional[bytes] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, bytes]:
-        """向 ESP32-S3 发送 Keep-Alive HTTP 请求；断链时自动重建一次连接。"""
-        with self._lock:
-            cfg = dict(self._config)
-        target = (cfg["DEVICE_IP"], int(cfg["DEVICE_PORT"]), float(cfg["HTTP_TIMEOUT_SEC"]))
+        """向指定目标 ESP32-S3 发送 Keep-Alive HTTP 请求；断链时自动重建一次连接。"""
+        state = self._targets[slot]
+        target = (ip, int(cfg["DEVICE_PORT"]), float(cfg["HTTP_TIMEOUT_SEC"]))
 
         req_headers = {"Connection": "keep-alive"}
         if cfg["CAST_TOKEN"]:
@@ -636,23 +696,23 @@ class CastService:
         if headers:
             req_headers.update(headers)
 
-        with self._push_io_lock:
+        with state.io_lock:
             last_exc: Optional[Exception] = None
             for _attempt in range(2):
                 try:
-                    if self._conn is None or self._conn_target != target:
-                        self._close_conn()
-                        self._conn = http.client.HTTPConnection(target[0], target[1], timeout=target[2])
-                        self._conn_target = target
-                    self._conn.request(method, path, body=body, headers=req_headers)
-                    resp = self._conn.getresponse()
+                    if state.conn is None or state.conn_target != target:
+                        self._close_target_conn(state)
+                        state.conn = http.client.HTTPConnection(target[0], target[1], timeout=target[2])
+                        state.conn_target = target
+                    state.conn.request(method, path, body=body, headers=req_headers)
+                    resp = state.conn.getresponse()
                     resp_body = resp.read()
                     if resp.will_close:
-                        self._close_conn()
+                        self._close_target_conn(state)
                     return resp.status, resp_body
                 except Exception as exc:
                     last_exc = exc
-                    self._close_conn()
+                    self._close_target_conn(state)
             raise RuntimeError(f"连接设备 {target[0]}:{target[1]} 失败: {last_exc}") from last_exc
 
     def get_config(self) -> Dict[str, Any]:
@@ -677,16 +737,23 @@ class CastService:
 
             save_env_config(self.env_path, new_cfg)
 
+            close_primary = False
+            close_secondary = False
             while True:
                 with self._lock:
                     # 若配置写盘/转码期间收到新图，退出锁按最新原图重算后再提交，避免旧图覆盖新帧
                     if self._latest_raw is not raw_copy:
                         raw_copy = self._latest_raw
                     else:
-                        target_changed = (
-                            new_cfg["DEVICE_IP"] != self._config["DEVICE_IP"]
-                            or new_cfg["DEVICE_PORT"] != self._config["DEVICE_PORT"]
+                        port_or_timeout_changed = (
+                            new_cfg["DEVICE_PORT"] != self._config["DEVICE_PORT"]
                             or new_cfg["HTTP_TIMEOUT_SEC"] != self._config["HTTP_TIMEOUT_SEC"]
+                        )
+                        primary_conn_changed = port_or_timeout_changed or (new_cfg["DEVICE_IP"] != self._config["DEVICE_IP"])
+                        secondary_conn_changed = (
+                            port_or_timeout_changed
+                            or new_cfg["DEVICE2_ENABLED"] != self._config["DEVICE2_ENABLED"]
+                            or new_cfg["DEVICE2_IP"] != self._config["DEVICE2_IP"]
                         )
                         policy_changed = (
                             new_cfg["AUTO_SWITCH"] != self._config["AUTO_SWITCH"]
@@ -697,17 +764,28 @@ class CastService:
                         if new_frame is not None:
                             self._latest_frame = new_frame
                             self._frame_seq += 1
-                        if target_changed or policy_changed:
-                            self._last_pushed_hash = None
-                            self._last_device_touch_mono = 0.0
+                        if primary_conn_changed or policy_changed:
+                            self._targets["primary"].last_pushed_hash = None
+                            self._targets["primary"].last_device_touch_mono = 0.0
+                        if secondary_conn_changed or policy_changed:
+                            self._targets["secondary"].last_pushed_hash = None
+                            self._targets["secondary"].last_device_touch_mono = 0.0
+                            if not new_cfg["DEVICE2_ENABLED"]:
+                                self._targets["secondary"].last_error = ""
+                                self._targets["secondary"].last_push_ms = None
+                        close_primary = primary_conn_changed
+                        close_secondary = secondary_conn_changed or (not new_cfg["DEVICE2_ENABLED"])
                         self._wakeup.notify_all()
                         break
 
                 new_frame = convert_image_to_mono(raw_copy, new_cfg) if raw_copy is not None else None
 
-            if target_changed:
-                with self._push_io_lock:
-                    self._close_conn()
+            if close_primary:
+                with self._targets["primary"].io_lock:
+                    self._close_target_conn(self._targets["primary"])
+            if close_secondary:
+                with self._targets["secondary"].io_lock:
+                    self._close_target_conn(self._targets["secondary"])
             return dict(new_cfg)
 
     def push_upstream_image(self, raw_bytes: bytes, push_now: bool = False) -> ConvertedFrame:
@@ -773,31 +851,52 @@ class CastService:
         if act == "disconnect":
             with self._lock:
                 self._paused = True
-                self._last_pushed_hash = None
-            try:
-                status, body = self._request_device("POST", "/api/cast/disconnect", body=b"")
-                resp_text = body.decode("utf-8", errors="replace")
-                if status >= 400:
-                    raise RuntimeError(f"设备返回状态 {status}: {resp_text}")
-                with self._lock:
-                    self._stats["last_device_response"] = resp_text
-                    self._stats["last_error"] = ""
-                return {"ok": True, "action": act, "paused": True, "device_response": resp_text}
-            except Exception as exc:
-                with self._lock:
-                    self._stats["last_error"] = str(exc)
-                return {"ok": False, "action": act, "paused": True, "error": str(exc)}
+                for state in self._targets.values():
+                    state.last_pushed_hash = None
+                cfg = dict(self._config)
+            specs = self._active_target_specs(cfg)
+
+            def _do_disconnect(slot: str, ip: str) -> Tuple[str, str, bool, str]:
+                try:
+                    status, body = self._request_target(slot, ip, cfg, "POST", "/api/cast/disconnect", body=b"")
+                    resp_text = body.decode("utf-8", errors="replace")
+                    if status >= 400:
+                        raise RuntimeError(f"设备返回状态 {status}: {resp_text}")
+                    return slot, ip, True, resp_text
+                except Exception as exc:
+                    return slot, ip, False, str(exc)
+
+            results = self._run_for_targets(specs, _do_disconnect)
+            errs: list[str] = []
+            primary_resp = ""
+            with self._lock:
+                for slot, ip, ok_flag, msg in results:
+                    st = self._targets[slot]
+                    if ok_flag:
+                        st.last_error = ""
+                        st.last_device_response = msg
+                        if slot == "primary":
+                            primary_resp = msg
+                    else:
+                        label = "设备1" if slot == "primary" else "设备2"
+                        err_text = f"[{label} {ip}] {msg}"
+                        st.last_error = msg
+                        errs.append(err_text)
+                self._stats["last_error"] = " | ".join(errs)
+                if primary_resp:
+                    self._stats["last_device_response"] = primary_resp
+            if errs:
+                return {"ok": False, "action": act, "paused": True, "error": " | ".join(errs)}
+            return {"ok": True, "action": act, "paused": True, "device_response": primary_resp}
 
         raise ConfigValidationError(f"未知控制指令: {act}")
 
-    def query_device_status(self) -> Dict[str, Any]:
-        """代理查询设备端 /api/cast/status，避免前端浏览器的跨源限制。"""
-        with self._lock:
-            cfg = dict(self._config)
+    @staticmethod
+    def _query_single_device_status(ip: str, cfg: Dict[str, Any]) -> Dict[str, Any]:
         conn: Optional[http.client.HTTPConnection] = None
         try:
             conn = http.client.HTTPConnection(
-                cfg["DEVICE_IP"], int(cfg["DEVICE_PORT"]), timeout=float(cfg["HTTP_TIMEOUT_SEC"])
+                ip, int(cfg["DEVICE_PORT"]), timeout=float(cfg["HTTP_TIMEOUT_SEC"])
             )
             headers = {}
             if cfg["CAST_TOKEN"]:
@@ -817,9 +916,32 @@ class CastService:
                 except Exception:
                     pass
 
+    def query_device_status(self) -> Dict[str, Any]:
+        """代理查询设备端 /api/cast/status，开启设备 2 时并行返回双设备状态。"""
+        with self._lock:
+            cfg = dict(self._config)
+        specs = self._active_target_specs(cfg)
+        results = self._run_for_targets(specs, lambda slot, ip: (slot, ip, self._query_single_device_status(ip, cfg)))
+        primary_res = dict(results[0][2])
+        if len(results) > 1:
+            sec_ip = results[1][1]
+            sec_res = results[1][2]
+            primary_res["secondary"] = {"ip": sec_ip, **sec_res}
+        return primary_res
+
     def get_health(self) -> Dict[str, Any]:
         """返回后台服务健康状态、最新帧摘要与推送统计。"""
         with self._lock:
+            active_specs = self._active_target_specs(self._config)
+            targets_summary = [
+                {
+                    "slot": slot,
+                    "ip": ip,
+                    "last_push_ms": self._targets[slot].last_push_ms,
+                    "last_error": self._targets[slot].last_error,
+                }
+                for slot, ip in active_specs
+            ]
             return {
                 "ok": True,
                 "running": self._running,
@@ -831,6 +953,7 @@ class CastService:
                 "last_received_at": self._last_received_at,
                 "config": dict(self._config),
                 "stats": dict(self._stats),
+                "targets": targets_summary,
             }
 
     def _push_once_locked_snapshot(self) -> Tuple[bool, Optional[ConvertedFrame], int, Dict[str, Any], bool]:
@@ -844,26 +967,39 @@ class CastService:
             )
 
     def _push_loop(self) -> None:
-        """后台定时推送主循环：按 PUSH_INTERVAL_MS 下发变更帧并发送保活心跳。"""
+        """后台定时推送主循环：按 PUSH_INTERVAL_MS 下发变更帧并发送保活心跳（支持双设备并行）。"""
         while not self._stop_event.is_set():
             paused, frame, seq, cfg, force = self._push_once_locked_snapshot()
             interval_sec = max(0.05, float(cfg["PUSH_INTERVAL_MS"]) / 1000.0)
             now_mono = time.monotonic()
 
             if frame is not None and (not paused or force):
-                should_push = force or (not cfg["SKIP_UNCHANGED"]) or (frame.sha256 != self._last_pushed_hash)
-                if should_push:
+                active_specs = self._active_target_specs(cfg)
+                with self._lock:
+                    due_specs = [
+                        (slot, ip)
+                        for slot, ip in active_specs
+                        if force or (not cfg["SKIP_UNCHANGED"]) or (self._targets[slot].last_pushed_hash != frame.sha256)
+                    ]
+                if due_specs:
                     with self._lock:
                         self._force_push = False
-                    self._send_frame(frame, seq, cfg, now_mono)
+                    self._send_frame_to_targets(frame, seq, cfg, due_specs, now_mono)
                 else:
-                    # 帧未变化：跳过图像传输，必要时发保活心跳
+                    # 全部启用目标帧未变化：跳过图像传输，按需发送保活心跳
                     with self._lock:
                         self._last_pushed_seq = seq
                         self._stats["skipped_frames"] += 1
-                    hb_sec = int(cfg["HEARTBEAT_INTERVAL_SEC"])
-                    if hb_sec > 0 and self._last_device_touch_mono > 0 and (now_mono - self._last_device_touch_mono) >= hb_sec:
-                        self._send_heartbeat(cfg, now_mono)
+                        hb_sec = int(cfg["HEARTBEAT_INTERVAL_SEC"])
+                        hb_specs = [
+                            (slot, ip)
+                            for slot, ip in active_specs
+                            if hb_sec > 0
+                            and self._targets[slot].last_device_touch_mono > 0
+                            and (now_mono - self._targets[slot].last_device_touch_mono) >= hb_sec
+                        ]
+                    if hb_specs:
+                        self._send_heartbeat_to_targets(cfg, hb_specs, now_mono)
             elif force:
                 with self._lock:
                     self._force_push = False
@@ -875,49 +1011,107 @@ class CastService:
                     continue
                 self._wakeup.wait(timeout=interval_sec)
 
-    def _send_frame(self, frame: ConvertedFrame, seq: int, cfg: Dict[str, Any], now_mono: float) -> None:
-        t0 = time.monotonic()
+    def _send_frame_to_targets(
+        self,
+        frame: ConvertedFrame,
+        seq: int,
+        cfg: Dict[str, Any],
+        specs: list[Tuple[str, str]],
+        now_mono: float,
+    ) -> None:
         headers = {
             "Content-Type": "application/octet-stream",
             "X-Auto-Switch": "1" if cfg["AUTO_SWITCH"] else "0",
             "X-Cast-Timeout": str(int(cfg["CAST_TIMEOUT_SEC"])),
         }
-        try:
-            status, body = self._request_device("POST", "/api/cast/frame", body=frame.mono_bytes, headers=headers)
-            resp_text = body.decode("utf-8", errors="replace")
-            if status >= 400:
-                raise RuntimeError(f"设备返回 HTTP {status}: {resp_text}")
-            elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-            with self._lock:
-                self._last_pushed_hash = frame.sha256
-                self._last_pushed_seq = seq
-                self._last_device_touch_mono = now_mono
-                self._stats["pushed_frames"] += 1
-                self._stats["last_push_ms"] = elapsed_ms
-                self._stats["last_push_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                self._stats["last_error"] = ""
-                self._stats["last_device_response"] = resp_text
-        except Exception as exc:
-            with self._lock:
-                self._stats["failed_pushes"] += 1
-                self._stats["last_error"] = str(exc)
 
-    def _send_heartbeat(self, cfg: Dict[str, Any], now_mono: float) -> None:
+        def _push_one(slot: str, ip: str) -> Tuple[str, str, bool, Optional[float], str]:
+            t0 = time.monotonic()
+            try:
+                status, body = self._request_target(slot, ip, cfg, "POST", "/api/cast/frame", body=frame.mono_bytes, headers=headers)
+                resp_text = body.decode("utf-8", errors="replace")
+                if status >= 400:
+                    raise RuntimeError(f"设备返回 HTTP {status}: {resp_text}")
+                return slot, ip, True, round((time.monotonic() - t0) * 1000.0, 2), resp_text
+            except Exception as exc:
+                return slot, ip, False, None, str(exc)
+
+        results = self._run_for_targets(specs, _push_one)
+        ok_count = 0
+        fail_count = 0
+        errs: list[str] = []
+        max_ms: Optional[float] = None
+        last_resp = ""
+
+        with self._lock:
+            self._last_pushed_seq = seq
+            for slot, ip, ok_flag, elapsed_ms, msg in results:
+                st = self._targets[slot]
+                if ok_flag:
+                    ok_count += 1
+                    st.last_pushed_hash = frame.sha256
+                    st.last_device_touch_mono = now_mono
+                    st.last_push_ms = elapsed_ms
+                    st.last_error = ""
+                    st.last_device_response = msg
+                    if elapsed_ms is not None and (max_ms is None or elapsed_ms > max_ms):
+                        max_ms = elapsed_ms
+                    if slot == "primary" or not last_resp:
+                        last_resp = msg
+                else:
+                    fail_count += 1
+                    label = "设备1" if slot == "primary" else "设备2"
+                    st.last_error = msg
+                    errs.append(f"[{label} {ip}] {msg}")
+
+            self._stats["pushed_frames"] += ok_count
+            self._stats["failed_pushes"] += fail_count
+            if ok_count > 0:
+                self._stats["last_push_ms"] = max_ms
+                self._stats["last_push_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                self._stats["last_device_response"] = last_resp
+            self._stats["last_error"] = " | ".join(errs)
+
+    def _send_heartbeat_to_targets(self, cfg: Dict[str, Any], specs: list[Tuple[str, str]], now_mono: float) -> None:
         headers = {"X-Cast-Timeout": str(int(cfg["CAST_TIMEOUT_SEC"]))}
-        try:
-            status, body = self._request_device("POST", "/api/cast/heartbeat", body=b"", headers=headers)
-            resp_text = body.decode("utf-8", errors="replace")
-            if status >= 400:
-                raise RuntimeError(f"心跳返回 HTTP {status}: {resp_text}")
-            with self._lock:
-                self._last_device_touch_mono = now_mono
-                self._stats["heartbeats_sent"] += 1
-                self._stats["last_error"] = ""
-                self._stats["last_device_response"] = resp_text
-        except Exception as exc:
-            with self._lock:
-                self._stats["failed_pushes"] += 1
-                self._stats["last_error"] = str(exc)
+
+        def _hb_one(slot: str, ip: str) -> Tuple[str, str, bool, str]:
+            try:
+                status, body = self._request_target(slot, ip, cfg, "POST", "/api/cast/heartbeat", body=b"", headers=headers)
+                resp_text = body.decode("utf-8", errors="replace")
+                if status >= 400:
+                    raise RuntimeError(f"心跳返回 HTTP {status}: {resp_text}")
+                return slot, ip, True, resp_text
+            except Exception as exc:
+                return slot, ip, False, str(exc)
+
+        results = self._run_for_targets(specs, _hb_one)
+        ok_count = 0
+        fail_count = 0
+        errs: list[str] = []
+        last_resp = ""
+
+        with self._lock:
+            for slot, ip, ok_flag, msg in results:
+                st = self._targets[slot]
+                if ok_flag:
+                    ok_count += 1
+                    st.last_device_touch_mono = now_mono
+                    st.last_error = ""
+                    st.last_device_response = msg
+                    if slot == "primary" or not last_resp:
+                        last_resp = msg
+                else:
+                    fail_count += 1
+                    label = "设备1" if slot == "primary" else "设备2"
+                    st.last_error = msg
+                    errs.append(f"[{label} {ip}] {msg}")
+
+            self._stats["heartbeats_sent"] += ok_count
+            self._stats["failed_pushes"] += fail_count
+            if last_resp:
+                self._stats["last_device_response"] = last_resp
+            self._stats["last_error"] = " | ".join(errs)
 
 
 def _extract_uploaded_image(content_type: str, body: bytes) -> bytes:
@@ -955,11 +1149,61 @@ class CastHTTPServer(ThreadingHTTPServer):
     """持有 CastService 实例的多线程 HTTP 服务容器。"""
 
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows 下关闭 SO_REUSEADDR，防止多个 CastServer 实例绑定同一端口抢推画面
+    allow_reuse_address = (sys.platform != "win32")
 
     def __init__(self, server_address: Tuple[str, int], service: CastService):
         self.service = service
         super().__init__(server_address, CastRequestHandler)
+
+    def server_bind(self) -> None:
+        # Windows 下启用独占端口绑定，杜绝多个 CastServer 同时监听同一端口
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+_ERROR_ALREADY_EXISTS = 183
+_ERROR_ACCESS_DENIED = 5
+
+
+def _acquire_single_instance_mutex(name: str) -> Optional[int]:
+    """Windows 下申请命名互斥体防多开；已存在或被高权限实例占用返回 None，非 Windows 返回占位值 1。"""
+    if sys.platform != "win32":
+        return 1
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.CreateMutexW(None, False, name)
+        err = ctypes.get_last_error()
+        if not handle:
+            return None if err in (_ERROR_ALREADY_EXISTS, _ERROR_ACCESS_DENIED) else 1
+        if err == _ERROR_ALREADY_EXISTS:
+            kernel32.CloseHandle(handle)
+            return None
+        return int(handle)
+    except Exception:
+        return 1
+
+
+def _release_single_instance_mutex(handle: Optional[int]) -> None:
+    """释放 Windows 命名互斥体句柄。"""
+    if sys.platform != "win32" or handle is None or handle <= 1:
+        return
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(handle))
+    except Exception:
+        pass
 
 
 class CastRequestHandler(BaseHTTPRequestHandler):
@@ -1273,49 +1517,71 @@ def main() -> int:
 
     service = CastService(env_path)
     cfg = service.get_config()
-    try:
-        httpd = create_http_server(service, cfg["LISTEN_HOST"], int(cfg["LISTEN_PORT"]))
-    except OSError as exc:
-        print(f"[错误] 无法启动服务监听 {cfg['LISTEN_HOST']}:{cfg['LISTEN_PORT']} ({exc})，请检查端口是否已被现有 CastServer 实例占用")
+    listen_port = int(cfg["LISTEN_PORT"])
+    use_tray = _should_use_tray(args.tray, args.no_tray, bool(getattr(sys, "frozen", False)))
+
+    mutex_handle = _acquire_single_instance_mutex("Local\\WaveshareRLCDCastServer")
+    if mutex_handle is None:
+        print("[提示] 已有 CastServer 实例在运行，跳过重复启动")
+        if use_tray and listen_port > 0:
+            try:
+                webbrowser.open(f"http://127.0.0.1:{listen_port}/")
+            except Exception:
+                pass
         if log_fp is not None:
             try:
                 log_fp.flush()
                 log_fp.close()
             except Exception:
                 pass
-        return 1
-
-    def _shutdown_handler(signum, frame):
-        raise KeyboardInterrupt()
-
-    signal.signal(signal.SIGINT, _shutdown_handler)
-    signal.signal(signal.SIGTERM, _shutdown_handler)
-
-    service.start()
-    print(f"无线投屏后台与网页控台已启动: http://127.0.0.1:{httpd.server_port}")
-    print(f"目标设备地址: http://{cfg['DEVICE_IP']}:{cfg['DEVICE_PORT']}/api/cast/frame")
+        return 0
 
     try:
-        if _should_use_tray(args.tray, args.no_tray, bool(getattr(sys, "frozen", False))):
-            _run_with_tray(httpd, service, active_log_path)
-        else:
-            httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\n正在停止投屏后台服务...")
-    finally:
         try:
-            httpd.shutdown()
-        except Exception:
-            pass
-        httpd.server_close()
-        service.stop()
-        if log_fp is not None:
+            httpd = create_http_server(service, cfg["LISTEN_HOST"], listen_port)
+        except OSError as exc:
+            print(f"[错误] 无法启动服务监听 {cfg['LISTEN_HOST']}:{listen_port} ({exc})，请检查端口是否已被现有 CastServer 实例占用")
+            if log_fp is not None:
+                try:
+                    log_fp.flush()
+                    log_fp.close()
+                except Exception:
+                    pass
+            return 1
+
+        def _shutdown_handler(signum, frame):
+            raise KeyboardInterrupt()
+
+        signal.signal(signal.SIGINT, _shutdown_handler)
+        signal.signal(signal.SIGTERM, _shutdown_handler)
+
+        service.start()
+        print(f"无线投屏后台与网页控台已启动: http://127.0.0.1:{httpd.server_port}")
+        print(f"目标设备地址: http://{cfg['DEVICE_IP']}:{cfg['DEVICE_PORT']}/api/cast/frame")
+
+        try:
+            if use_tray:
+                _run_with_tray(httpd, service, active_log_path)
+            else:
+                httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\n正在停止投屏后台服务...")
+        finally:
             try:
-                log_fp.flush()
-                log_fp.close()
+                httpd.shutdown()
             except Exception:
                 pass
-    return 0
+            httpd.server_close()
+            service.stop()
+            if log_fp is not None:
+                try:
+                    log_fp.flush()
+                    log_fp.close()
+                except Exception:
+                    pass
+        return 0
+    finally:
+        _release_single_instance_mutex(mutex_handle)
 
 
 if __name__ == "__main__":
